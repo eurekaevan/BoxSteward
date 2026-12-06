@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -558,3 +559,76 @@ class PackagingTests(unittest.TestCase):
         result = self.run_function(self.release, "check_os")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("using systemd is required", result.stderr)
+
+
+class HoppingBootstrapTests(unittest.TestCase):
+    """Check startup identity and refusal of the host network before any network writes."""
+
+    def test_bootstrap_keeps_checkout_user_and_requests_private_namespaces(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "sing-box"
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o700)
+            log = root / "bootstrap.json"
+            unshare = root / "unshare"
+            unshare.write_text(
+                "#!/usr/bin/env python3\nimport json,os,pathlib,sys\n"
+                "pathlib.Path(os.environ['BOOTSTRAP_LOG']).write_text(json.dumps("
+                "{'uid':os.geteuid(),'args':sys.argv[1:],'parent':os.environ['_SB_TEST_PARENT_NETNS']}))\n"
+                "sys.exit(19)\n"
+            )
+            unshare.chmod(0o700)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(ROOT / "tests/hopping_integration.py"),
+                    "--sing-box",
+                    str(binary),
+                ],
+                env={
+                    **os.environ,
+                    "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                    "BOOTSTRAP_LOG": str(log),
+                },
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 19, result.stderr)
+            recorded = json.loads(log.read_text())
+            self.assertEqual(recorded["uid"], os.geteuid())
+            self.assertEqual(recorded["parent"], os.readlink("/proc/self/ns/net"))
+            self.assertEqual(
+                recorded["args"],
+                [
+                    "-Urn",
+                    sys.executable,
+                    "-B",
+                    str(ROOT / "tests/hopping_integration.py"),
+                    "--inside-netns",
+                    "--sing-box",
+                    str(binary),
+                ],
+            )
+
+    def test_inside_mode_refuses_missing_or_unchanged_parent_namespace(self):
+        for parent in ("", os.readlink("/proc/self/ns/net")):
+            with self.subTest(parent=parent):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(ROOT / "tests/hopping_integration.py"),
+                        "--inside-netns",
+                        "--sing-box",
+                        sys.executable,
+                    ],
+                    env={**os.environ, "_SB_TEST_PARENT_NETNS": parent},
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("refusing to configure the host network namespace", result.stderr)

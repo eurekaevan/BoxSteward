@@ -45,5 +45,8 @@ jobs:
           "$binary" version
           printf 'SING_BOX=%s\n' "$binary" >> "$GITHUB_ENV"
       - name: Real HY2 stream, hopping and firewall cleanup
-        # The test refuses to touch the parent network namespace; unsupported runners fail.
-        run: sudo python3 -B tests/hopping_integration.py --sing-box "$SING_BOX"
+        # Keep checkout access under its owning user. The test obtains capabilities
+        # only inside its own user/network namespace and refuses the parent namespace.
+        run: |
+          test -r tests/hopping_integration.py
+          python3 -B tests/hopping_integration.py --sing-box "$SING_BOX"
