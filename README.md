@@ -1,10 +1,10 @@
-# sing-box-deploy
+# boxsteward
 
 一个面向 Linux 服务器的 sing-box 部署与管理脚本。脚本提供中文交互菜单，可从官方软件源安装稳定版 sing-box，生成 **VLESS Reality + Hysteria2 + AnyTLS + TUIC** 四组入站，并将流量按 **Google / YouTube、AI、其他** 分流到三组上游代理（每组可独立选择 SOCKS5 或 HTTPS）。
 
 同时提供配置编辑、待应用配置、事务回滚、防火墙归属管理、端口跳跃、备份恢复、内核更新和卸载等日常运维功能。
 
-> 源码入口是 `sing-box-deploy.sh`，Python 逻辑位于 `lib/sb_deploy/`；可打包生成独立发布脚本。测试使用隔离环境，不会修改本机真实部署。
+> 源码入口是 `boxsteward.sh`，Python 逻辑位于 `lib/boxsteward/`；可打包生成独立发布脚本。测试使用隔离环境，不会修改本机真实部署。
 
 ---
 
@@ -58,24 +58,28 @@
 
 ### 1. 获取脚本
 
-```bash
-git clone https://github.com/eurekaevan/sb-deploy.git sb-deploy
-cd sb-deploy
-chmod +x sing-box-deploy.sh
-```
-
-源码版需同时保留 `sing-box-deploy.sh` 和 `lib/`。需要单文件复制到服务器时，先在源码目录打包：
+从 [GitHub Releases](https://github.com/eurekaevan/sb-deploy/releases) 的同一版本下载 `boxsteward.sh` 和 `SHA256SUMS`。将两者放在同一目录，并在运行前核对校验值。
 
 ```bash
-python3 -B scripts/build_release.py --output dist/sing-box-deploy.sh
+sha256sum --check SHA256SUMS
 ```
 
-将生成的 `dist/sing-box-deploy.sh` 单独复制到服务器即可运行，不需要安装 Python 第三方依赖。打包保留源码顶部的默认参数；修改默认值后需重新打包。发布包通过 fd 3 把内嵌模块交给 Python，并通过 fd 4 传递版本化的 NUL 分隔运行上下文，不占用命令行参数长度或调用方的 stdin；密码、私钥等待写入字段值不会进入 argv 或子进程环境。以下命令可用于源码版，也可用于生成的发布脚本。
+需要编辑或自行构建时，可以克隆源码。源码入口和 `lib/` 需保持在同一目录。
+
+```bash
+git clone https://github.com/eurekaevan/sb-deploy.git boxsteward
+cd boxsteward
+python3 -B scripts/build_release.py
+```
+
+生成的 `dist/boxsteward.sh` 内嵌所需模块，可单独复制到服务器运行。打包保留源码顶部的默认参数，因此修改默认值后需重新打包。
+
+维护者可在 GitHub **Actions → Build boxsteward release → Run workflow** 手动构建。默认只生成可下载的 Artifact。要公开发布，请在默认分支运行并勾选 `publish`。工作流按台北日期生成 `YYYY-MM-DD` 标签，上传独立脚本和校验文件，已有同日标签时停止。工作流需先进入默认分支，手动入口才会出现。
 
 ### 2. 进入管理菜单
 
 ```bash
-sudo bash sing-box-deploy.sh
+sudo bash boxsteward.sh
 ```
 
 不带参数或使用 `menu` 会进入中文管理菜单；在非交互环境中运行 `menu` 会显示帮助而不是等待输入。
@@ -95,7 +99,7 @@ sudo env \
   OTHER_SOCKS_HOST=other-upstream.example OTHER_SOCKS_PORT=1080 \
   OTHER_SOCKS_USER=other-user OTHER_SOCKS_PASS='other-pass' \
   SERVER_IP=203.0.113.10 \
-  bash sing-box-deploy.sh install
+  bash boxsteward.sh install
 ```
 
 上面仅演示非交互参数形式。生产环境不建议把真实密码直接写在命令行中，可改用下方的 `0600` 环境文件方式，避免密码进入 shell 历史和进程参数。
@@ -104,7 +108,7 @@ sudo env \
 
 - `/etc/sing-box/config.json` 必须不存在
 - `sing-box.service` 不得处于运行状态
-- 部署目录和 `sb-manager` 不得已存在
+- 部署目录和 `boxsteward` 不得已存在
 - 目标端口未被占用
 - 代理上游认证和 CONNECT 可用，HTTPS 同时校验 TLS 证书
 - Reality 握手目标 TLS 1.3、h2 与证书校验通过；显式指定 `REALITY_DOMAIN` 时只检查该域名，否则按默认及备选列表依次尝试
@@ -112,10 +116,12 @@ sudo env \
 安装完成后会自动安装快捷命令：
 
 ```bash
-sudo sb-manager
+sudo boxsteward
 ```
 
-`sb-manager` 实际执行的是 `/var/lib/sing-box/deployment/manager.sh`。安装或更新快捷命令时会自动打包，因此已安装入口不依赖原仓库目录，现有事务回滚也覆盖打包失败。
+`boxsteward` 实际执行的是 `/var/lib/sing-box/deployment/manager.sh`。安装或更新快捷命令时会自动打包，因此已安装入口不依赖原仓库目录，现有事务回滚也覆盖打包失败。
+
+旧部署可运行 `sudo bash boxsteward.sh setup-manager` 安装新命令。旧 `sb-manager` 入口仍可调用同一份管理脚本，现有配置、防火墙归属记录与备份目录也继续使用。
 
 ---
 
@@ -131,7 +137,7 @@ sudo sb-manager
 | `/var/lib/sing-box/deployment/pending/` | 待应用修改（未生效） |
 | `/var/lib/sing-box/deployment/hopping.json` | Hysteria2 端口跳跃状态 |
 | `/var/lib/sing-box/deployment/firewall-owned.json` | 本脚本拥有的防火墙规则记录 |
-| `/usr/local/bin/sb-manager` | 快捷管理入口 |
+| `/usr/local/bin/boxsteward` | 快捷管理入口 |
 | `/etc/systemd/system/sing-box-hopping.service` | 端口跳跃服务（启用时生成） |
 | `/var/backups/sing-box-deploy/` | 默认备份目录 |
 | `/usr/bin/sing-box` | 官方软件包安装的内核 |
@@ -169,13 +175,13 @@ sudo sb-manager
 
 ```bash
 # 应用待应用修改并重启服务
-sudo bash sing-box-deploy.sh apply
+sudo bash boxsteward.sh apply
 
 # 丢弃待应用修改
-sudo DISCARD_CONFIRM=YES bash sing-box-deploy.sh discard-pending
+sudo DISCARD_CONFIRM=YES bash boxsteward.sh discard-pending
 
 # 查看运行状态、真实版本、已确认运行配置和待应用配置
-sudo bash sing-box-deploy.sh summary
+sudo bash boxsteward.sh summary
 ```
 
 说明：
@@ -189,19 +195,19 @@ sudo bash sing-box-deploy.sh summary
 
 ```bash
 # 修改字段（值必须是合法 JSON）
-sudo bash sing-box-deploy.sh edit-field vless /tls/handshake_timeout '"15s"'
+sudo bash boxsteward.sh edit-field vless /tls/handshake_timeout '"15s"'
 
 # 布尔开关
-sudo bash sing-box-deploy.sh edit-field tuic /zero_rtt_handshake true
+sudo bash boxsteward.sh edit-field tuic /zero_rtt_handshake true
 
 # 移除字段
-sudo bash sing-box-deploy.sh edit-field tuic /heartbeat :remove
+sudo bash boxsteward.sh edit-field tuic /heartbeat :remove
 
 # 使用编辑器完整编辑入站 JSON
-sudo bash sing-box-deploy.sh edit-protocol vless
+sudo bash boxsteward.sh edit-protocol vless
 
 # 指定编辑器
-sudo VISUAL=vim bash sing-box-deploy.sh edit-protocol vless
+sudo VISUAL=vim bash boxsteward.sh edit-protocol vless
 ```
 
 字段路径使用 JSON Pointer（例如 `/tls/reality/handshake/server_port`）。完整编辑默认使用 `nano`，可通过 `VISUAL` / `EDITOR` 覆盖。
@@ -213,12 +219,12 @@ sudo VISUAL=vim bash sing-box-deploy.sh edit-protocol vless
 ### 服务与状态
 
 ```bash
-sudo bash sing-box-deploy.sh status
-sudo bash sing-box-deploy.sh logs
-sudo bash sing-box-deploy.sh check
-sudo bash sing-box-deploy.sh start
-sudo bash sing-box-deploy.sh stop
-sudo bash sing-box-deploy.sh restart
+sudo bash boxsteward.sh status
+sudo bash boxsteward.sh logs
+sudo bash boxsteward.sh check
+sudo bash boxsteward.sh start
+sudo bash boxsteward.sh stop
+sudo bash boxsteward.sh restart
 ```
 
 - `status`：服务状态、监听检查、配置校验、跳跃服务检查
@@ -229,19 +235,19 @@ sudo bash sing-box-deploy.sh restart
 
 ```bash
 # 查看节点参数、分享链接、JSON 和 Clash/Mihomo YAML
-sudo bash sing-box-deploy.sh show
+sudo bash boxsteward.sh show
 
 # 查看 outbound JSON
-sudo bash sing-box-deploy.sh show-json
+sudo bash boxsteward.sh show-json
 
 # 查看 Clash/Mihomo proxies YAML
-sudo bash sing-box-deploy.sh show-yaml
+sudo bash boxsteward.sh show-yaml
 
 # 导出客户端资料到 deployment/client
-sudo bash sing-box-deploy.sh export
+sudo bash boxsteward.sh export
 
 # 可选导出 proxies.yaml
-sudo bash sing-box-deploy.sh export-yaml
+sudo bash boxsteward.sh export-yaml
 ```
 
 `export` 会生成：
@@ -257,22 +263,22 @@ YAML 使用证书指纹校验（`skip-cert-verify: false`）；JSON 内嵌证书
 
 ```bash
 # 修改端口（未指定的端口保留当前值）
-sudo VLESS_PORT=8443 bash sing-box-deploy.sh set-ports
+sudo VLESS_PORT=8443 bash boxsteward.sh set-ports
 
 # 修改 SNI
 sudo NEW_REALITY_DOMAIN=www.example.com \
   NEW_HY2_SNI=www.example.com \
   NEW_ANYTLS_SNI=www.example.com \
-  bash sing-box-deploy.sh set-sni
+  bash boxsteward.sh set-sni
 
 # 修改凭据
-sudo NEW_UUID=... NEW_HY2_PASS=... bash sing-box-deploy.sh set-credentials
+sudo NEW_UUID=... NEW_HY2_PASS=... bash boxsteward.sh set-credentials
 
 # 重新生成某个协议（保留端口和 SNI）
-sudo bash sing-box-deploy.sh regenerate vless
+sudo bash boxsteward.sh regenerate vless
 
 # 轮换全部凭据（旧节点会失效）
-sudo bash sing-box-deploy.sh rotate-credentials
+sudo bash boxsteward.sh rotate-credentials
 ```
 
 显式修改 `NEW_REALITY_DOMAIN` 时，脚本只检查该域名的 TLS 1.3、h2 和证书；通过后保存到待应用配置，执行 `apply` 才生效。不指定时，安装会从默认域名和备选域名中自动选择第一个可用的握手目标。
@@ -283,10 +289,10 @@ sudo bash sing-box-deploy.sh rotate-credentials
 
 ```bash
 # 暂存为 warn（默认，不记录访问域名），执行 apply 后生效
-sudo bash sing-box-deploy.sh set-log-level warn
+sudo bash boxsteward.sh set-log-level warn
 
 # 排查问题时临时使用 debug 或 info
-sudo bash sing-box-deploy.sh set-log-level debug
+sudo bash boxsteward.sh set-log-level debug
 ```
 
 环境变量 `LOG_LEVEL` 控制新生成配置的日志级别，默认 `warn`。`info` / `debug` 可能记录目标域名，排障完成后建议恢复为 `warn`。
@@ -295,15 +301,15 @@ sudo bash sing-box-deploy.sh set-log-level debug
 
 ```bash
 # 修改单组：交互选择 socks5 或 https，回车保留当前协议和参数
-sudo bash sing-box-deploy.sh set-ai-proxy
-sudo bash sing-box-deploy.sh set-google-proxy
-sudo bash sing-box-deploy.sh set-other-proxy
+sudo bash boxsteward.sh set-ai-proxy
+sudo bash boxsteward.sh set-google-proxy
+sudo bash boxsteward.sh set-other-proxy
 
 # 同时修改三组
-sudo bash sing-box-deploy.sh configure-proxies
+sudo bash boxsteward.sh configure-proxies
 
 # 开关三组出口的 TCP Fast Open（SOCKS5、HTTPS 均支持）
-sudo SOCKS_TFO=false bash sing-box-deploy.sh set-tfo
+sudo SOCKS_TFO=false bash boxsteward.sh set-tfo
 ```
 
 每组独立选择协议，允许混用。`set-ai-socks` / `set-google-socks` / `set-other-socks` / `configure-socks` 继续作为兼容命令；旧 `*_SOCKS_HOST/PORT/USER/PASS` 参数也继续有效。
@@ -314,8 +320,8 @@ sudo SOCKS_TFO=false bash sing-box-deploy.sh set-tfo
 sudo AI_PROXY_PROTOCOL=https \
   AI_PROXY_HOST=proxy.example.com AI_PROXY_PORT=443 \
   AI_PROXY_SNI=proxy.example.com \
-  bash sing-box-deploy.sh set-ai-proxy
-sudo bash sing-box-deploy.sh apply
+  bash boxsteward.sh set-ai-proxy
+sudo bash boxsteward.sh apply
 ```
 
 示例沿用当前认证信息；交互输入隐藏密码，也可在私密环境文件中填写 `AI_PROXY_USER` / `AI_PROXY_PASS`。HTTPS 支持 Basic 认证；用户名和密码均为空时不发送认证，交互输入 `:clear` 可清除当前认证。普通回车保留现有值。
@@ -336,10 +342,10 @@ HTTPS 使用 sing-box 的 [`http` 出站与 TLS](https://sing-box.sagernet.org/c
 
 ```bash
 sudo ANYTLS_PORT=10443 NEW_ANYTLS_SNI=www.example.com \
-  bash sing-box-deploy.sh add-anytls
+  bash boxsteward.sh add-anytls
 
 sudo TUIC_PORT=11443 NEW_TUIC_SNI=www.example.com \
-  bash sing-box-deploy.sh add-tuic
+  bash boxsteward.sh add-tuic
 ```
 
 修改后会进入待应用区，执行 `apply` 才生效。
@@ -350,10 +356,10 @@ sudo TUIC_PORT=11443 NEW_TUIC_SNI=www.example.com \
 # 开启 UDP 跳跃
 sudo HY2_HOP_PORTS='20000:20100,30000' \
   HY2_HOP_INTERVAL=30s \
-  bash sing-box-deploy.sh set-hopping
+  bash boxsteward.sh set-hopping
 
 # 关闭跳跃
-sudo bash sing-box-deploy.sh disable-hopping
+sudo bash boxsteward.sh disable-hopping
 ```
 
 - `HY2_HOP_EXCLUDE` 默认为 `auto`，自动排除本机已占用的 UDP 端口。
@@ -365,12 +371,12 @@ sudo bash sing-box-deploy.sh disable-hopping
 ### 防火墙
 
 ```bash
-sudo bash sing-box-deploy.sh firewall-status
-sudo bash sing-box-deploy.sh firewall-details
-sudo bash sing-box-deploy.sh firewall-auto true
-sudo bash sing-box-deploy.sh firewall-auto false
-sudo FIREWALL_CONFIRM=YES bash sing-box-deploy.sh firewall-enable ufw
-sudo FIREWALL_CONFIRM=YES bash sing-box-deploy.sh firewall-disable ufw
+sudo bash boxsteward.sh firewall-status
+sudo bash boxsteward.sh firewall-details
+sudo bash boxsteward.sh firewall-auto true
+sudo bash boxsteward.sh firewall-auto false
+sudo FIREWALL_CONFIRM=YES bash boxsteward.sh firewall-enable ufw
+sudo FIREWALL_CONFIRM=YES bash boxsteward.sh firewall-disable ufw
 ```
 
 - 脚本自动放行只管理自己记录的端口，不会删除无归属的旧规则。
@@ -382,13 +388,13 @@ sudo FIREWALL_CONFIRM=YES bash sing-box-deploy.sh firewall-disable ufw
 
 ```bash
 # 备份到默认目录
-sudo bash sing-box-deploy.sh backup
+sudo bash boxsteward.sh backup
 
 # 指定备份路径
-sudo bash sing-box-deploy.sh backup /root/sb-20260101.tar.gz
+sudo bash boxsteward.sh backup /root/sb-20260101.tar.gz
 
 # 恢复
-sudo bash sing-box-deploy.sh restore /root/sb-20260101.tar.gz
+sudo bash boxsteward.sh restore /root/sb-20260101.tar.gz
 ```
 
 备份包包含：
@@ -406,12 +412,12 @@ sudo bash sing-box-deploy.sh restore /root/sb-20260101.tar.gz
 - 可重新生成的 `client/` 导出资料
 - 缓存文件
 
-> 备份包含节点密码和私钥，请存放在 root 专属目录并妥善保管。备份路径不能覆盖部署目录、配置目录、`sb-manager` 入口或跳跃服务文件。
+> 备份包含节点密码和私钥，请存放在 root 专属目录并妥善保管。备份路径不能覆盖部署目录、配置目录、`boxsteward` 入口或跳跃服务文件。
 
 ### 更新内核
 
 ```bash
-sudo bash sing-box-deploy.sh update
+sudo bash boxsteward.sh update
 ```
 
 更新流程会先下载当前版本的回滚包，再通过官方源升级。更新后确认：
@@ -427,7 +433,7 @@ sudo bash sing-box-deploy.sh update
 ### 卸载
 
 ```bash
-sudo UNINSTALL_CONFIRM=YES bash sing-box-deploy.sh uninstall
+sudo UNINSTALL_CONFIRM=YES bash boxsteward.sh uninstall
 ```
 
 卸载前会自动备份，然后移除：
@@ -435,7 +441,7 @@ sudo UNINSTALL_CONFIRM=YES bash sing-box-deploy.sh uninstall
 - sing-box 软件包
 - `/etc/sing-box/config.json`
 - `/var/lib/sing-box/deployment`
-- `sb-manager`
+- `boxsteward`
 - 跳跃服务文件
 - 本脚本拥有的防火墙规则
 
@@ -507,7 +513,7 @@ Bash 与 Python 不再通过环境变量传递配置和凭据。Bash 在调用 P
 SBD_CONTEXT\0 1\0 KEY\0VALUE\0 ... READY\0
 ```
 
-首帧固定为 `SBD_CONTEXT`，第二帧是协议版本 `1`，随后是成对的键和值，最后一帧为 `READY`。Python 的 `sb_deploy.context` 在启动时读取并校验该流；版本不匹配或格式错误会直接失败，并提示使用配套的 shell 脚本；空值也作为有效值保留。该通道独立于命令行参数、环境变量和 stdin，因此 Python 及其子进程不会从环境变量获得密码、私钥、UUID、待写入字段值，`ps` 也不会显示这些值。直接调用 Python 模块的测试通过 `sb_deploy.context.temporary()` 注入同一份映射。
+首帧固定为 `SBD_CONTEXT`，第二帧是协议版本 `1`，随后是成对的键和值，最后一帧为 `READY`。Python 的 `boxsteward.context` 在启动时读取并校验该流；版本不匹配或格式错误会直接失败，并提示使用配套的 shell 脚本；空值也作为有效值保留。该通道独立于命令行参数、环境变量和 stdin，因此 Python 及其子进程不会从环境变量获得密码、私钥、UUID、待写入字段值，`ps` 也不会显示这些值。直接调用 Python 模块的测试通过 `boxsteward.context.temporary()` 注入同一份映射。
 
 从环境变量启动脚本时，已知凭据变量仍可作为输入覆盖，但脚本会在启动早期移除它们的 `export` 属性；它们只保留为当前 shell 的变量，随后仅通过 fd 4 传给 Python。代理主机、端口等非秘密参数仍可作为环境变量使用。
 
@@ -527,7 +533,7 @@ EOF
 set -a
 . /root/sb-install.env
 set +a
-bash /root/sb-deploy/sing-box-deploy.sh install
+bash /root/boxsteward/boxsteward.sh install
 ```
 
 ---
@@ -547,9 +553,9 @@ bash /root/sb-deploy/sing-box-deploy.sh install
 续期托管自签证书：
 
 ```bash
-sudo sb-manager renew-certs  # 仅暂存；保留私钥、SNI、SAN 和其他证书扩展
-sudo sb-manager apply        # 手动应用并重启；失败时回滚
-sudo sb-manager show-yaml    # 获取更新后的客户端资料
+sudo boxsteward renew-certs  # 仅暂存；保留私钥、SNI、SAN 和其他证书扩展
+sudo boxsteward apply        # 手动应用并重启；失败时回滚
+sudo boxsteward show-yaml    # 获取更新后的客户端资料
 ```
 
 续期会改变证书 SHA-256 指纹，继续使用原有证书校验策略；**应用后必须重新导出并导入客户端节点**。多协议共用一张证书时仅续期一次；续期失败会恢复之前的待应用内容。
@@ -563,8 +569,8 @@ sudo sb-manager show-yaml    # 获取更新后的客户端资料
 ### 服务异常
 
 ```bash
-sudo sb-manager status
-sudo sb-manager logs
+sudo boxsteward status
+sudo boxsteward logs
 sudo journalctl -u sing-box.service -n 100 --no-pager
 ```
 
@@ -579,7 +585,7 @@ ss -lntup
 ### 配置校验失败
 
 ```bash
-sudo bash sing-box-deploy.sh status
+sudo bash boxsteward.sh status
 sudo /usr/bin/sing-box check -C /etc/sing-box
 ```
 
@@ -598,7 +604,7 @@ sudo /usr/bin/sing-box check -C /etc/sing-box
 脚本会先读取 `ip route get 1.1.1.1` 的本机出口地址，再依次尝试 `api.ipify.org`、`icanhazip.com`、`ifconfig.me/ip`、`checkip.amazonaws.com`，并过滤私网、回环等非公网地址。全部失败时手动指定：
 
 ```bash
-sudo SERVER_IP=203.0.113.10 bash sing-box-deploy.sh export
+sudo SERVER_IP=203.0.113.10 bash boxsteward.sh export
 ```
 
 `SERVER_IP` 只影响客户端导出，不写回服务端配置。
@@ -608,7 +614,7 @@ sudo SERVER_IP=203.0.113.10 bash sing-box-deploy.sh export
 安装时会校验握手域名的 TLS 1.3、h2 和证书。默认域名失败后会自动尝试 README 中列出的备选域名；如果全部失败，选择一个网络可达、同时支持 TLS 1.3 和 h2 的第三方域名：
 
 ```bash
-sudo REALITY_DOMAIN=www.example.com bash sing-box-deploy.sh install
+sudo REALITY_DOMAIN=www.example.com bash boxsteward.sh install
 ```
 
 显式指定的域名不会自动回退到其他候选，失败时安装会停止。已有部署修改域名使用 `set-sni`，并需执行 `apply`。
@@ -631,8 +637,8 @@ sudo REALITY_DOMAIN=www.example.com bash sing-box-deploy.sh install
 
 ```bash
 python3 -m pip install -r requirements-dev.txt
-bash -n sing-box-deploy.sh
-shellcheck sing-box-deploy.sh
+bash -n boxsteward.sh
+shellcheck boxsteward.sh
 ruff check .
 python3 -B tests/run_tests.py --group fast  # 直接导入 Python 模块、本地 TLS 代理、发布包契约及发行版检测
 python3 -B tests/run_tests.py --group slow  # 临时目录中的系统生命周期回归
@@ -674,10 +680,10 @@ python3 tests/hopping_integration.py --sing-box /usr/bin/sing-box
 ```text
 .
 ├── README.md
-├── sing-box-deploy.sh          # Bash 管理界面、事务、systemd 与包管理
+├── boxsteward.sh          # Bash 管理界面、事务、systemd 与包管理
 ├── lib/
 │   ├── runner.py              # 先读取 fd 4 上下文，再按模块/动作分派
-│   └── sb_deploy/
+│   └── boxsteward/
 │       ├── __init__.py        # Python 包入口
 │       ├── context.py         # 版本化 Shell→Python 上下文协议
 │       ├── configuration.py   # 配置生成、代理出口编辑、TLS 路径与字段修改
@@ -688,7 +694,7 @@ python3 tests/hopping_integration.py --sing-box /usr/bin/sing-box
 │       ├── network.py         # 地址检查与连接探测
 │       ├── backup.py          # 私密归档、校验及恢复
 │       └── bundle.py          # 源码与独立发布包共用的打包逻辑
-├── scripts/build_release.py   # 生成 dist/sing-box-deploy.sh；不提交生成文件
+├── scripts/build_release.py   # 生成 dist/boxsteward.sh；不提交生成文件
 ├── tests/
 │   ├── run_tests.py           # fast / slow / all 分组入口
 │   ├── test_modules.py        # 模块直接单测与发布包契约（快组）
@@ -697,7 +703,8 @@ python3 tests/hopping_integration.py --sing-box /usr/bin/sing-box
 │   └── hopping_integration.py # 真实 Hysteria2 跳跃测试（network namespace）
 ├── .github/workflows/
 │   ├── ci.yml                # 静态检查与 Debian/Ubuntu/Fedora 测试
-│   └── nightly.yml           # 固定真实内核的每日网络集成
+│   ├── nightly.yml           # 固定真实内核的每日网络集成
+│   └── release.yml           # 手动构建与日期标签发布
 ├── requirements-dev.txt       # 固定开发检查工具；服务器无需安装
 ├── ruff.toml                 # Python 静态检查规则
 └── .gitignore                # 排除缓存与生成的发布包

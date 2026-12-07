@@ -15,9 +15,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
-from sb_deploy import backup, certificates, configuration, firewall, hopping, network, nodes
-from sb_deploy import context as sb_context
-from sb_deploy.bundle import bundle_script
+from boxsteward import backup, certificates, configuration, firewall, hopping, network, nodes
+from boxsteward import context as sb_context
+from boxsteward.bundle import bundle_script
 
 
 class ModuleTests(unittest.TestCase):
@@ -450,9 +450,9 @@ class PackagingTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        source = (ROOT / "sing-box-deploy.sh").read_text()
+        source = (ROOT / "boxsteward.sh").read_text()
         self.release = self.root / "standalone.sh"
-        self.release.write_text(bundle_script(source, ROOT / "lib/sb_deploy"))
+        self.release.write_text(bundle_script(source, ROOT / "lib/boxsteward"))
 
     def run_function(self, script, command, stdin=""):
         library = script.read_text().split('\ncase "${1:')[0]
@@ -494,7 +494,7 @@ class PackagingTests(unittest.TestCase):
             )
         )
         command = f"CONFIG={shlex.quote(str(config))}; APP={shlex.quote(str(self.root))}; node_config summary"
-        source = ROOT / "sing-box-deploy.sh"
+        source = ROOT / "boxsteward.sh"
         # Sourcing a string makes BASH_SOURCE unavailable; fix its module root explicitly.
         original = self.run_function(
             source, "PYTHON_ROOT=" + shlex.quote(str(ROOT / "lib")) + "\n" + command
@@ -517,12 +517,12 @@ class PackagingTests(unittest.TestCase):
 
     def test_bundle_is_reproducible_and_preserves_source_defaults(self):
         source = (
-            (ROOT / "sing-box-deploy.sh")
+            (ROOT / "boxsteward.sh")
             .read_text()
             .replace("DEFAULT_HY2_PORT='443'", "DEFAULT_HY2_PORT='9443'")
         )
-        first = bundle_script(source, ROOT / "lib/sb_deploy")
-        self.assertEqual(first, bundle_script(source, ROOT / "lib/sb_deploy"))
+        first = bundle_script(source, ROOT / "lib/boxsteward")
+        self.assertEqual(first, bundle_script(source, ROOT / "lib/boxsteward"))
         self.assertIn("DEFAULT_HY2_PORT='9443'", first)
         self.assertEqual(first, bundle_script(first, self.root / "no-modules"))
 

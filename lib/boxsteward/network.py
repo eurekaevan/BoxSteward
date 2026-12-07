@@ -25,7 +25,7 @@ def check_socks():
     import struct
     import sys
 
-    from sb_deploy.context import context
+    from boxsteward.context import context
 
     prefix = context.require("SOCKS_PROFILE").upper() + "_SOCKS"
     e = context
@@ -209,7 +209,7 @@ def check_proxy():
     import json
     import sys
 
-    from sb_deploy.context import context
+    from boxsteward.context import context
 
     profile = context.require("SOCKS_PROFILE").upper()
     protocol = context.get(profile + "_PROXY_PROTOCOL", "socks5")
@@ -252,7 +252,7 @@ def public_ipv4():
     import ipaddress
     import sys
 
-    from sb_deploy.context import context
+    from boxsteward.context import context
 
     try:
         ip = ipaddress.IPv4Address(context.require("SERVER_IP"))

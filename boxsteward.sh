@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box deployment with config-driven inbound editing and owned firewall management.
+# boxsteward: sing-box deployment, configuration and firewall management.
 # Google/YouTube, remaining AI and other public traffic use independent SOCKS5/HTTPS proxies.
 # Installs stable sing-box from the official APT/DNF repository; uses packaged systemd unit.
 # Tested syntactically on Linux; run as root on a systemd server with apt-get or dnf.
@@ -111,7 +111,8 @@ unset _secret
 # Installation paths and rule sources.
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 PYTHON_ROOT="${SCRIPT_PATH%/*}/lib"
-MANAGER="/usr/local/bin/sb-manager"
+MANAGER="/usr/local/bin/boxsteward"
+LEGACY_MANAGER="${MANAGER%/*}/sb-manager"
 APP="/var/lib/sing-box/deployment"
 BIN="/usr/bin/sing-box"
 CONFIG="/etc/sing-box/config.json"
@@ -139,6 +140,7 @@ PACKAGE_ROLLBACK=0
 CLIENT_EXPORT_FAILED=0
 OLD_PACKAGE=""
 OLD_PACKAGE_ID=""
+# Keep on-host firewall ownership markers and backup paths compatible with existing installs.
 FW_MARK="sing-box-deploy-$BASHPID"
 FW_SSH_MARK='sing-box-deploy SSH safeguard'
 
@@ -243,7 +245,7 @@ menu_choices() {
   done < <(printf '%s' "$1")
 }
 
-log() { printf '\n' >&2; ui info "[sing-box-deploy] $*" >&2; }
+log() { printf '\n' >&2; ui info "[boxsteward] $*" >&2; }
 success() { printf '\n' >&2; ui success "[成功] $*" >&2; }
 warn() { printf '\n' >&2; ui warning "[提示] $*" >&2; }
 die() { printf '\n' >&2; ui error "[ERROR] $*" >&2; exit 1; }
@@ -354,7 +356,7 @@ trap 'exit 143' TERM
 # Command help and installation prerequisites.
 usage() {
   cat <<'EOF'
-用法：以 root 身份运行 bash sing-box-deploy.sh [命令]
+用法：以 root 身份运行 bash boxsteward.sh [命令]
   不带参数 / menu       进入中文管理菜单（非交互运行时显示帮助）
   install              安装 VLESS Reality + Hysteria2 + AnyTLS + TUIC 及三组代理
   apply                应用全部待应用修改并重启服务（失败自动回滚，保留待应用修改）
@@ -393,7 +395,7 @@ usage() {
   show / show-json / show-yaml   查看节点参数、分享链接、JSON 或 Clash/Mihomo proxies（含密码）
   export               导出到 /var/lib/sing-box/deployment/client
   start / stop / restart / status / logs / check    服务和连接检查
-  setup-manager        安装或更新快捷管理命令 sb-manager
+  setup-manager        安装或更新快捷管理命令 boxsteward
 
 终端使用颜色强调状态与风险；重定向、TERM=dumb 或 NO_COLOR 时输出纯文本。
 源码顶部 DEFAULT_* 是首次安装默认值，环境变量优先，交互输入可覆盖。
@@ -1974,11 +1976,15 @@ status_cmd() {
   return "$result"
 }
 
+owns_manager() {
+  [[ -f "$1" && ! -L "$1" ]] && grep -qxF "$2" "$1"
+}
+
 install_manager() {
   [[ ${STAGING:-0} != 1 ]] || return 0
   [[ ! -L "$MANAGER" ]] || die '管理入口是符号链接，拒绝覆盖。'
   if [[ -e "$MANAGER" ]]; then
-    grep -qxF '# sing-box-deploy 管理入口' "$MANAGER" || die '该管理命令不属于本脚本，拒绝覆盖。'
+    owns_manager "$MANAGER" '# boxsteward 管理入口' || die '该管理命令不属于本脚本，拒绝覆盖。'
   fi
   [[ -f "$SCRIPT_PATH" ]] || die '请先把脚本保存为文件，再运行安装。'
   install -d -m 0700 "$APP"
@@ -1987,9 +1993,9 @@ install_manager() {
     python_module bundle build "$SCRIPT_PATH" "$TEMP/manager.sh"
     install -m 0700 "$TEMP/manager.sh" "$APP/manager.sh"
   fi
-  printf '#!/usr/bin/env bash\n# sing-box-deploy 管理入口\nexec bash %q "$@"\n' "$APP/manager.sh" > "$MANAGER"
+  printf '#!/usr/bin/env bash\n# boxsteward 管理入口\nexec bash %q "$@"\n' "$APP/manager.sh" > "$MANAGER"
   chmod 0700 "$MANAGER"
-  log '快捷管理命令已安装：sb-manager'
+  log '快捷管理命令已安装：boxsteward'
 }
 
 setup_manager() {
@@ -2542,9 +2548,13 @@ uninstall_cmd() {
   require_no_pending
   check_os
   [[ -f "$CONFIG" ]] || die '没有可卸载的配置。'
-  if [[ -e "$MANAGER" ]]; then
-    # shellcheck disable=SC2015 # Both validation conditions must succeed; otherwise fail.
-    [[ ! -L "$MANAGER" ]] && grep -qxF '# sing-box-deploy 管理入口' "$MANAGER" || die '管理入口不属于本脚本，拒绝删除。'
+  if [[ -e "$MANAGER" || -L "$MANAGER" ]]; then
+    owns_manager "$MANAGER" '# boxsteward 管理入口' || die '管理入口不属于本脚本，拒绝删除。'
+  fi
+  local -a manager_paths=("$MANAGER")
+  # The old wrapper still runs the shared manager.sh, so remove it on uninstall only if owned.
+  if owns_manager "$LEGACY_MANAGER" '# sing-box-deploy 管理入口'; then
+    manager_paths+=("$LEGACY_MANAGER")
   fi
   backup_cmd
   local answer="${UNINSTALL_CONFIRM:-}"
@@ -2553,7 +2563,7 @@ uninstall_cmd() {
     read -r -p '确认卸载请输入 YES：' answer
   fi
   [[ "$answer" == YES ]] || die '未确认卸载，已保留现有部署。'
-  begin_transaction uninstall "$CONFIG" "$APP" "$MANAGER" "$HOP_UNIT_FILE"
+  begin_transaction uninstall "$CONFIG" "$APP" "${manager_paths[@]}" "$HOP_UNIT_FILE"
   prepare_package_rollback
   snapshot_hopping
   if [[ -f "$APP/hopping.json" ]]; then hopping_runtime stop; fi
@@ -2576,7 +2586,7 @@ uninstall_cmd() {
   local removed_status
   if package_is_installed; then die '软件包仍然安装，已停止清理并恢复原部署。'
   else removed_status=$?; [[ $removed_status == 1 ]] || die '无法确认软件包卸载状态。'; fi
-  rm -f "$CONFIG" "$MANAGER" "$HOP_UNIT_FILE"
+  rm -f "$CONFIG" "${manager_paths[@]}" "$HOP_UNIT_FILE"
   rm -rf "$APP"
   systemctl daemon-reload
   PACKAGE_ROLLBACK=0
@@ -2588,7 +2598,7 @@ uninstall_cmd() {
 main_menu() {
   need_root
   [[ -t 0 ]] || { usage; return 0; }
-  run_menu 'sing-box 管理工具' summary \
+  run_menu 'boxsteward · sing-box 管理工具' summary \
     '节点与协议' @group \
     '安装' install \
     '修改协议配置' @protocol_menu \
@@ -2600,7 +2610,7 @@ main_menu() {
     '查看日志' logs \
     '检查连接' check \
     '维护与工具' @group \
-    '安装 / 更新快捷命令 sb-manager' setup-manager \
+    '安装 / 更新快捷命令 boxsteward' setup-manager \
     '更新 sing-box 内核' update \
     '手动备份已应用配置' backup \
     '恢复配置备份' restore \

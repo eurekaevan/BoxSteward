@@ -3,10 +3,10 @@
 import importlib
 import sys
 
-from sb_deploy.context import load
+from boxsteward.context import load
 
 load()
 module_name, action = sys.argv[1:3]
 sys.argv = [module_name, *sys.argv[3:]]
-module = importlib.import_module("sb_deploy." + module_name)
+module = importlib.import_module("boxsteward." + module_name)
 getattr(module, action)()

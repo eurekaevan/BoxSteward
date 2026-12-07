@@ -12,7 +12,7 @@ def status():
     import subprocess
     import sys
 
-    from sb_deploy.context import context
+    from boxsteward.context import context
 
     def emit(level, message):
         sys.stdout.write(level + "\0" + message + "\0")

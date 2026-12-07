@@ -29,12 +29,12 @@ jobs:
           python -m pip install -r requirements-dev.txt
       - name: Check source and standalone release
         run: |
-          bash -n sing-box-deploy.sh
-          shellcheck sing-box-deploy.sh
+          bash -n boxsteward.sh
+          shellcheck boxsteward.sh
           ruff check .
-          python scripts/build_release.py --output dist/sing-box-deploy.sh
-          bash -n dist/sing-box-deploy.sh
-          shellcheck dist/sing-box-deploy.sh
+          python scripts/build_release.py --output dist/boxsteward.sh
+          bash -n dist/boxsteward.sh
+          shellcheck dist/boxsteward.sh
 
   tests:
     name: Tests (${{ matrix.image }})

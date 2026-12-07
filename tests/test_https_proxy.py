@@ -18,9 +18,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
-from sb_deploy import context as sb_context
+from boxsteward import context as sb_context
 
-spec = importlib.util.spec_from_file_location("https_network", ROOT / "lib/sb_deploy/network.py")
+spec = importlib.util.spec_from_file_location("https_network", ROOT / "lib/boxsteward/network.py")
 network = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(network)
 

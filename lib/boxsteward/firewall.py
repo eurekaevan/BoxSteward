@@ -123,7 +123,7 @@ def ssh_listeners():
     import re
     import sys
 
-    from sb_deploy.context import context
+    from boxsteward.context import context
 
     listeners = {}
     ssh = set()
@@ -284,7 +284,7 @@ def ownership():
     import sys
     import tempfile
 
-    from sb_deploy.context import context
+    from boxsteward.context import context
 
     app = pathlib.Path(context.require("APP"))
     ledger = app / "firewall-owned.json"
@@ -595,7 +595,7 @@ def nft_handles():
     import json
     import sys
 
-    from sb_deploy.context import context
+    from boxsteward.context import context
 
     for item in json.load(sys.stdin)["nftables"]:
         r = item.get("rule", {})

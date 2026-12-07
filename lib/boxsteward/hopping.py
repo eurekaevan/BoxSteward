@@ -23,7 +23,7 @@ def prepare():
     import re
     import sys
 
-    from sb_deploy.context import context
+    from boxsteward.context import context
 
     root = pathlib.Path(sys.argv[1])
     e = context

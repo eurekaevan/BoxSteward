@@ -12,7 +12,7 @@ def archive():
     import tarfile
     import tempfile
 
-    from sb_deploy.context import context
+    from boxsteward.context import context
 
     app = pathlib.Path(context.require("APP"))
     config = pathlib.Path(context.require("CONFIG"))
@@ -44,6 +44,7 @@ def archive():
 
     if action == "create":
         directory = pathlib.Path(context.require("BACKUP_DIR"))
+        manager = pathlib.Path(context.require("MANAGER"))
 
         def inside(path, root):
             try:
@@ -58,7 +59,8 @@ def archive():
                 or inside(path, config.parent)
                 or path.resolve()
                 in (
-                    pathlib.Path(context.require("MANAGER")).resolve(),
+                    manager.resolve(),
+                    manager.with_name("sb-manager").resolve(),
                     pathlib.Path(context.require("HOP_UNIT_FILE")).resolve(),
                 )
             ):

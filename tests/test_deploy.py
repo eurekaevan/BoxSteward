@@ -10,7 +10,7 @@ import threading
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parents[1] / 'sing-box-deploy.sh'
+SCRIPT = Path(__file__).resolve().parents[1] / 'boxsteward.sh'
 SOURCE = SCRIPT.read_text()
 LIB = SOURCE[:SOURCE.index('\ncase "${1:')]
 
@@ -28,7 +28,7 @@ class DeployTests(unittest.TestCase):
         source = source.replace('/etc/apt', str(self.root / 'etc/apt'))
         source = source.replace('/etc/default/ufw', str(self.root/'etc/default/ufw'))
         source = source.replace('/etc/ufw', str(self.root/'etc/ufw'))
-        source = source.replace('/usr/local/bin/sb-manager', str(self.root / 'bin/sb-manager'))
+        source = source.replace('/usr/local/bin/boxsteward', str(self.root / 'bin/boxsteward'))
         source = source.replace('/etc/systemd/system/sing-box-hopping.service',str(self.root/'units/sing-box-hopping.service'))
         source = source.replace('/var/backups/sing-box-deploy',str(self.root/'backups'))
         self.lib = self.root / 'lib.sh'
@@ -44,7 +44,7 @@ class DeployTests(unittest.TestCase):
                 ('/etc/apt', str(self.root/'etc/apt')),
                 ('/etc/default/ufw', str(self.root/'etc/default/ufw')),
                 ('/etc/ufw', str(self.root/'etc/ufw')),
-                ('/usr/local/bin/sb-manager', str(self.root/'bin/sb-manager')),
+                ('/usr/local/bin/boxsteward', str(self.root/'bin/boxsteward')),
                 ('/etc/systemd/system/sing-box-hopping.service', str(self.root/'units/sing-box-hopping.service')),
                 ('/var/backups/sing-box-deploy', str(self.root/'backups')),
             ):
@@ -2516,7 +2516,7 @@ download_rules() { :; }
                          [('vless',443),('hysteria2',443),('anytls',8443),('tuic',10443)])
         self.assertFalse((self.app/'client/proxies.yaml').exists())
         self.assertTrue((self.app/'manager.sh').exists())
-        self.assertTrue((self.root/'bin/sb-manager').exists())
+        self.assertTrue((self.root/'bin/boxsteward').exists())
         self.assertTrue((self.app/'client/nodes.txt').exists())
         self.assertEqual(json.loads((self.app/'firewall-owned.json').read_text()),[])
         self.assertTrue((self.root/'active').exists())
@@ -2535,7 +2535,7 @@ fresh_install
         self.assertNotEqual(result.returncode,0)
         self.assertFalse(self.config.exists())
         self.assertFalse(self.app.exists())
-        self.assertFalse((self.root/'bin/sb-manager').exists())
+        self.assertFalse((self.root/'bin/boxsteward').exists())
         self.assertEqual(json.loads(self.firewall_state.read_text())['ufw'],[])
         self.assertFalse((self.root/'active').exists())
         self.assertFalse((self.root/'enabled').exists())
@@ -2544,7 +2544,7 @@ fresh_install
         self.managed_node()
         result=self.run_bash('setup_manager')
         self.assertEqual(result.returncode,0,result.stderr)
-        self.assertEqual((self.root/'bin/sb-manager').stat().st_mode&0o777,0o700)
+        self.assertEqual((self.root/'bin/boxsteward').stat().st_mode&0o777,0o700)
         self.assertEqual((self.app/'manager.sh').stat().st_mode&0o777,0o700)
         before=self.file_snapshot()
         (self.root/'active').touch()
@@ -2562,6 +2562,19 @@ fresh_install
         result=self.run_bash('SCRIPT_PATH="'+str(source)+'"\nsetup_manager\n"$MANAGER" "first argument" second')
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertEqual(result.stdout,'first argument\nsecond\n')
+
+    def test_setup_manager_keeps_existing_sb_manager_wrapper(self):
+        self.managed_node()
+        legacy = self.root / 'bin/sb-manager'
+        legacy.parent.mkdir()
+        old_wrapper = f'#!/bin/bash\n# sing-box-deploy 管理入口\nexec bash "{self.app}/manager.sh" "$@"\n'
+        legacy.write_text(old_wrapper)
+        legacy.chmod(0o700)
+        result = self.run_bash('setup_manager')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(legacy.read_text(), old_wrapper)
+        self.assertIn('# boxsteward 管理入口', (legacy.parent / 'boxsteward').read_text())
+        self.assertIn('# BUNDLED PYTHON', (self.app / 'manager.sh').read_text())
 
     def test_manager_can_update_itself(self):
         self.managed_node()
@@ -3156,13 +3169,16 @@ cp "$TEMP/hopping-plan.json" "$TEST_ROOT/plan.json"
     def test_uninstall_backup_survives_and_only_owned_items_are_removed(self):
         import tarfile
         self.setup_uninstall_fixture(anytls=True)
+        legacy = self.root / 'bin/sb-manager'
+        legacy.write_text('#!/bin/bash\n# sing-box-deploy 管理入口\n')
         original=json.loads(self.config.read_text())
         admin=(self.config.parent/'admin-extra.json').read_bytes()
         result=self.run_bash('uninstall_cmd',UNINSTALL_CONFIRM='YES')
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertFalse(self.config.exists())
         self.assertFalse(self.app.exists())
-        self.assertFalse((self.root/'bin/sb-manager').exists())
+        self.assertFalse((self.root/'bin/boxsteward').exists())
+        self.assertFalse(legacy.exists())
         self.assertEqual(json.loads(self.package_state.read_text())['installed'],'')
         self.assertEqual(json.loads(self.package_state.read_text())['dependencies'],['curl','openssl','python3'])
         self.assertEqual(json.loads(self.firewall_state.read_text())['ufw'],['ALLOW 22/tcp'])
@@ -3191,12 +3207,12 @@ cp "$TEMP/hopping-plan.json" "$TEST_ROOT/plan.json"
     def test_uninstall_package_removal_error_restores_package_files_and_service(self):
         old,_=self.setup_uninstall_fixture(remove_fail=True)
         before=self.file_snapshot();firewall=json.loads(self.firewall_state.read_text())
-        wrapper=(self.root/'bin/sb-manager').read_bytes()
+        wrapper=(self.root/'bin/boxsteward').read_bytes()
         result=self.run_bash('uninstall_cmd',UNINSTALL_CONFIRM='YES')
         self.assertNotEqual(result.returncode,0)
         self.assertEqual(json.loads(self.package_state.read_text())['installed'],old)
         self.assertEqual(self.file_snapshot(),before)
-        self.assertEqual((self.root/'bin/sb-manager').read_bytes(),wrapper)
+        self.assertEqual((self.root/'bin/boxsteward').read_bytes(),wrapper)
         self.assertEqual(json.loads(self.firewall_state.read_text()),firewall)
         self.assertTrue((self.root/'active').exists())
         self.assertTrue((self.root/'enabled').exists())
@@ -3206,7 +3222,7 @@ cp "$TEMP/hopping-plan.json" "$TEST_ROOT/plan.json"
     def test_uninstall_failure_after_files_removed_restores_everything(self):
         old,_=self.setup_uninstall_fixture(anytls=True)
         before=self.file_snapshot();firewall=json.loads(self.firewall_state.read_text())
-        wrapper=(self.root/'bin/sb-manager').read_bytes()
+        wrapper=(self.root/'bin/boxsteward').read_bytes()
         (self.root/'fail-daemon-reload').touch()
         self.prelude=self.prelude.replace('  case "$1" in\n    cat)',
             '  case "$1" in\n    daemon-reload) if [[ -f "$TEST_ROOT/fail-daemon-reload" ]]; then rm "$TEST_ROOT/fail-daemon-reload"; return 1; fi ;;\n    cat)',1)
@@ -3216,7 +3232,7 @@ cp "$TEMP/hopping-plan.json" "$TEST_ROOT/plan.json"
         self.assertTrue(state['app_missing_at_rollback'])
         self.assertEqual(state['installed'],old)
         self.assertEqual(self.file_snapshot(),before)
-        self.assertEqual((self.root/'bin/sb-manager').read_bytes(),wrapper)
+        self.assertEqual((self.root/'bin/boxsteward').read_bytes(),wrapper)
         self.assertEqual(json.loads(self.firewall_state.read_text()),firewall)
         self.assertTrue((self.root/'active').exists())
         self.assertTrue((self.root/'enabled').exists())
@@ -3239,7 +3255,7 @@ cp "$TEMP/hopping-plan.json" "$TEST_ROOT/plan.json"
 
     def test_uninstall_refuses_administrator_wrapper(self):
         old,_=self.setup_uninstall_fixture()
-        wrapper=self.root/'bin/sb-manager'
+        wrapper=self.root/'bin/boxsteward'
         wrapper.write_text('#!/bin/bash\n# administrator managed entry\n')
         before=self.file_snapshot();firewall=json.loads(self.firewall_state.read_text())
         result=self.run_bash('uninstall_cmd',UNINSTALL_CONFIRM='YES')
@@ -3274,7 +3290,7 @@ cp "$TEMP/hopping-plan.json" "$TEST_ROOT/plan.json"
         self.managed_node()
         result=self.run_bash('backup_cmd');self.assertEqual(result.returncode,0,result.stderr)
         archive=next((self.root/'backups').glob('*.tar.gz'))
-        manager=self.root/'bin/sb-manager';manager.parent.mkdir();manager.write_text('unrelated admin tool')
+        manager=self.root/'bin/boxsteward';manager.parent.mkdir();manager.write_text('unrelated admin tool')
         before=self.file_snapshot()
         result=self.run_bash('restore_backup "'+str(archive)+'"')
         self.assertNotEqual(result.returncode,0)

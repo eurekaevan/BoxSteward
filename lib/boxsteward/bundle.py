@@ -23,17 +23,17 @@ def bundle_script(source: str, modules: Path) -> str:
     payload = base64.b85encode(zlib.compress(json.dumps(sources).encode(), 9)).decode()
     bootstrap = f"""import base64, json, sys, types, zlib
 sources = json.loads(zlib.decompress(base64.b85decode({payload!r})))
-package = types.ModuleType("sb_deploy")
+package = types.ModuleType("boxsteward")
 package.__path__ = []
-sys.modules["sb_deploy"] = package
-context_module = types.ModuleType("sb_deploy.context")
+sys.modules["boxsteward"] = package
+context_module = types.ModuleType("boxsteward.context")
 exec(compile(sources["context"], "context.py", "exec"), context_module.__dict__)
-sys.modules["sb_deploy.context"] = context_module
+sys.modules["boxsteward.context"] = context_module
 package.context = context_module
 context_module.load()
 name, action = sys.argv[1:3]
 sys.argv = [name, *sys.argv[3:]]
-module = types.ModuleType("sb_deploy." + name)
+module = types.ModuleType("boxsteward." + name)
 exec(compile(sources[name], name + ".py", "exec"), module.__dict__)
 setattr(package, name, module)
 getattr(module, action)()

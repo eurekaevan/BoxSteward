@@ -7,14 +7,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
-from sb_deploy.bundle import bundle_script
+from boxsteward.bundle import bundle_script
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=ROOT / "dist/sing-box-deploy.sh")
+    parser.add_argument("--output", type=Path, default=ROOT / "dist/boxsteward.sh")
     args = parser.parse_args()
-    text = bundle_script((ROOT / "sing-box-deploy.sh").read_text(), ROOT / "lib/sb_deploy")
+    text = bundle_script((ROOT / "boxsteward.sh").read_text(), ROOT / "lib/boxsteward")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(text)
     args.output.chmod(0o700)

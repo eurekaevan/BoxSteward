@@ -51,7 +51,7 @@ jobs:
           test_dir="$(mktemp -d /tmp/sb-hopping.XXXXXX)"
           trap 'rm -rf -- "$test_dir"' EXIT
           mkdir "$test_dir/tests"
-          cp -R sing-box-deploy.sh lib "$test_dir/"
+          cp -R boxsteward.sh lib "$test_dir/"
           cp tests/hopping_integration.py tests/test_deploy.py "$test_dir/tests/"
           install -m 0700 "$SING_BOX" "$test_dir/sing-box"
           cd "$test_dir"

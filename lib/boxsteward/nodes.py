@@ -23,7 +23,7 @@ def run():
     import tempfile
     import uuid
 
-    from sb_deploy.context import context
+    from boxsteward.context import context
 
     p = pathlib.Path(context.require("CONFIG"))
     app = pathlib.Path(context.require("APP"))

@@ -40,7 +40,7 @@ def generate():
     import json
     import pathlib
 
-    from sb_deploy.context import context
+    from boxsteward.context import context
 
     p = pathlib.Path(context.require("APP"))
     e = context
@@ -235,7 +235,7 @@ def set_socks():
     import sys
     import tempfile
 
-    from sb_deploy.context import context
+    from boxsteward.context import context
 
     p = pathlib.Path(context.require("CONFIG"))
     c = json.loads(p.read_text())
@@ -343,7 +343,7 @@ def edit_field():
     import re
     import sys
 
-    from sb_deploy.context import context
+    from boxsteward.context import context
 
     obj = json.loads(pathlib.Path(sys.argv[1]).read_text())
     pointer = sys.argv[3]
