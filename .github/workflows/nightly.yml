@@ -29,8 +29,8 @@ jobs:
           persist-credentials: false
       - name: Install namespace and firewall dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y python3 openssl curl ca-certificates iproute2 nftables iptables util-linux
+          sudo -n apt-get update
+          sudo -n apt-get install -y python3 openssl curl ca-certificates iproute2 nftables iptables util-linux
       - name: Download and verify fixed official core
         run: |
           workdir="$(mktemp -d "$RUNNER_TEMP/sing-box.XXXXXX")"
@@ -45,8 +45,14 @@ jobs:
           "$binary" version
           printf 'SING_BOX=%s\n' "$binary" >> "$GITHUB_ENV"
       - name: Real HY2 stream, hopping and firewall cleanup
-        # Keep checkout access under its owning user. The test obtains capabilities
-        # only inside its own user/network namespace and refuses the parent namespace.
+        # Stage as the checkout owner, then use a privileged network namespace
+        # without depending on unprivileged UID mappings on the hosted runner.
         run: |
-          test -r tests/hopping_integration.py
-          python3 -B tests/hopping_integration.py --sing-box "$SING_BOX"
+          test_dir="$(mktemp -d /tmp/sb-hopping.XXXXXX)"
+          trap 'rm -rf -- "$test_dir"' EXIT
+          mkdir "$test_dir/tests"
+          cp -R sing-box-deploy.sh lib "$test_dir/"
+          cp tests/hopping_integration.py tests/test_deploy.py "$test_dir/tests/"
+          install -m 0700 "$SING_BOX" "$test_dir/sing-box"
+          cd "$test_dir"
+          sudo -n python3 -B tests/hopping_integration.py --sing-box "$test_dir/sing-box"

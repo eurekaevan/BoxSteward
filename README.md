@@ -651,7 +651,7 @@ CI 对 PR 和推送到 main/master 都运行静态检查及 Debian 12 / Ubuntu 2
 python3 tests/hopping_integration.py --sing-box /usr/bin/sing-box
 ```
 
-依赖：Linux user namespace、`iproute2`、`nftables`、`iptables`、`curl`、`nsenter`。 使用检出仓库的普通用户运行，不加 `sudo`；测试自行通过 `unshare -Urn` 在独立用户及网络命名空间内取得所需权限。测试明确移除单元测试夹具的伪防火墙和伪 `ss`，在新建的网络 namespace 内执行真实工具。
+依赖：Linux 命名空间、`iproute2`、`nftables`、`iptables`、`curl`、`unshare` 和 `nsenter`。普通用户运行时，测试用 `unshare -Urn` 创建用户和网络命名空间。GitHub nightly 将测试和内核复制到临时目录，再以 root 启动，测试仅创建网络命名空间。两种方式都会验证已进入独立网络，之后才运行真实防火墙工具。 测试用私有的 iptables 锁文件，避免与宿主机争用 `/run/xtables.lock`。
 
 ---
 

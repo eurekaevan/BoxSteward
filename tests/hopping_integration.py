@@ -1,7 +1,7 @@
-"""Real HY2 hopping test, always inside a fresh user/network namespace.
+"""Real HY2 hopping test, always inside a fresh network namespace.
 
 Run: python3 tests/hopping_integration.py --sing-box /usr/bin/sing-box
-Requires Linux user namespaces, iproute2, nftables, iptables, curl and nsenter.
+Requires Linux namespaces, iproute2, nftables, iptables, curl and nsenter.
 """
 import argparse
 import http.server
@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import shlex
+import shutil
 import socket
 import struct
 import subprocess
@@ -27,23 +28,30 @@ if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
 namespace = os.readlink('/proc/self/ns/net')
 if not args.inside_netns:
     env = {**os.environ, '_SB_TEST_PARENT_NETNS': namespace}
-    result = subprocess.run(['unshare', '-Urn', sys.executable, '-B', str(Path(__file__).resolve()), '--inside-netns', '--sing-box', binary], env=env)
+    # Root already has the privileges needed to create the test network namespace.
+    flags = '-n' if os.geteuid() == 0 else '-Urn'
+    try:
+        result = subprocess.run(
+            ['unshare', flags, sys.executable, '-B', str(Path(__file__).resolve()),
+             '--inside-netns', '--sing-box', binary],
+            env=env,
+        )
+    except OSError as error:
+        parser.exit(1, f'Cannot launch unshare {flags}: {error}\n')
+    if result.returncode:
+        print(f'Hopping integration via unshare {flags} failed (exit {result.returncode}).', file=sys.stderr)
     sys.exit(result.returncode)
 if not os.environ.get('_SB_TEST_PARENT_NETNS') or namespace == os.environ['_SB_TEST_PARENT_NETNS']:
     parser.error('refusing to configure the host network namespace')
+required_tools = ('bash', 'ip', 'ss', 'nft', 'iptables', 'curl', 'openssl', 'nsenter')
+missing_tools = [name for name in required_tools if not shutil.which(name)]
+if missing_tools:
+    parser.error('missing integration tools: ' + ', '.join(missing_tools))
 subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
-subprocess.run(['ip', 'link', 'add', 'dummy0', 'type', 'dummy'], check=True)
-subprocess.run(['ip', 'addr', 'add', '192.0.2.1/24', 'dev', 'dummy0'], check=True)
-subprocess.run(['ip', 'link', 'set', 'dummy0', 'up'], check=True)
-subprocess.run(['ip', 'route', 'add', 'default', 'dev', 'dummy0'], check=True)
 spec = importlib.util.spec_from_file_location('deploytests', str(Path(__file__).with_name('test_deploy.py')))
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 t = m.DeployTests()
-t.setUp()
-# Unit fixtures mask firewall commands and ss. Integration must use real tools
-# inside the namespace established above; retain only its file/service isolation.
-t.prelude += '\nexport PATH=' + shlex.quote(os.environ['PATH']) + '\nunset -f ss\n'
 processes = []
 clientns = None
 httpd = None
@@ -51,6 +59,11 @@ sniffer = None
 running = True
 observed = set()
 try:
+    t.setUp()
+    # Use real network tools inside the test namespace, retaining file/service isolation.
+    t.prelude += '\nexport PATH=' + shlex.quote(os.environ['PATH']) + '\nunset -f ss\n'
+    # The legacy iptables backend uses a filesystem lock shared across network namespaces.
+    xtables_env = {**os.environ, 'XTABLES_LOCKFILE': str(t.root / 'xtables.lock')}
     t.config.parent.mkdir(parents=True)
     for name in ('tls', 'client', 'rules'):
         (t.app / name).mkdir(parents=True)
@@ -121,12 +134,20 @@ hopping_runtime start
     thread = threading.Thread(target=sniff, daemon=True)
     thread.start()
     clientns = subprocess.Popen(['unshare', '-n', 'sleep', '120'])
-    for _ in range(100):
-        if os.readlink(f'/proc/{clientns.pid}/ns/net') != os.readlink('/proc/self/ns/net'):
-            break
+    for _ in range(300):
+        if clientns.poll() is not None:
+            raise RuntimeError(f'client unshare -n exited during startup (exit {clientns.returncode})')
+        try:
+            client_namespace = os.readlink(f'/proc/{clientns.pid}/ns/net')
+        except FileNotFoundError:
+            # The child can exit before procfs is read; poll again for its status.
+            pass
+        else:
+            if client_namespace != namespace:
+                break
         time.sleep(0.01)
     else:
-        raise RuntimeError('client network namespace did not start')
+        raise RuntimeError('client unshare -n did not enter a new network namespace within 3 seconds')
     prefix = ['nsenter', '-t', str(clientns.pid), '-n', '--']
     subprocess.run(['ip', 'link', 'add', 'veth-server', 'type', 'veth', 'peer', 'name', 'veth-client'], check=True)
     subprocess.run(['ip', 'link', 'set', 'veth-client', 'netns', str(clientns.pid)], check=True)
@@ -154,22 +175,29 @@ hopping_runtime start
     hop = json.loads((t.app / 'hopping.json').read_text())
     hop['backend'] = 'iptables'
     (t.app / 'hopping.json').write_text(json.dumps(hop))
-    r = t.run_bash('hopping_runtime start\nhopping_runtime stop')
+    r = t.run_bash('hopping_runtime start\nhopping_runtime stop', XTABLES_LOCKFILE=xtables_env['XTABLES_LOCKFILE'])
     assert r.returncode == 0, r.stderr
-    assert 'SB_HY2_HOP' not in subprocess.check_output(['iptables', '-t', 'nat', '-S'], text=True)
+    rules = subprocess.check_output(['iptables', '-t', 'nat', '-S'], text=True, env=xtables_env)
+    assert 'SB_HY2_HOP' not in rules
     print('PASS: real iptables fallback creates/removes only its private NAT chain')
 finally:
     running = False
-    if sniffer:
-        sniffer.close()
-    for p in processes:
-        if p.poll() is None:
-            p.terminate()
-    for p in processes:
-        p.wait(timeout=5)
-    if httpd:
-        httpd.shutdown()
     if clientns is not None:
-        clientns.terminate()
-        clientns.wait(timeout=5)
-    t.doCleanups()
+        processes.append(clientns)
+    try:
+        if sniffer:
+            sniffer.close()
+        for process in processes:
+            if process.poll() is None:
+                process.terminate()
+        for process in processes:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        if httpd:
+            httpd.shutdown()
+            httpd.server_close()
+    finally:
+        t.doCleanups()

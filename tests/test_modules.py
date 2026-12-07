@@ -564,7 +564,7 @@ class PackagingTests(unittest.TestCase):
 class HoppingBootstrapTests(unittest.TestCase):
     """Check startup identity and refusal of the host network before any network writes."""
 
-    def test_bootstrap_keeps_checkout_user_and_requests_private_namespaces(self):
+    def test_bootstrap_requests_network_isolation_with_the_current_privileges(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             binary = root / "sing-box"
@@ -597,13 +597,14 @@ class HoppingBootstrapTests(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(result.returncode, 19, result.stderr)
+            self.assertIn("failed (exit 19)", result.stderr)
             recorded = json.loads(log.read_text())
             self.assertEqual(recorded["uid"], os.geteuid())
             self.assertEqual(recorded["parent"], os.readlink("/proc/self/ns/net"))
             self.assertEqual(
                 recorded["args"],
                 [
-                    "-Urn",
+                    "-n" if os.geteuid() == 0 else "-Urn",
                     sys.executable,
                     "-B",
                     str(ROOT / "tests/hopping_integration.py"),
