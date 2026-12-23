@@ -39,8 +39,10 @@ _STUN_BINDING_RESPONSE = 0x0101
 _STUN_BINDING_ERROR = 0x0111
 _STUN_ATTR_MAPPED_ADDRESS = 0x0001
 _STUN_ATTR_CHANGE_REQUEST = 0x0003
+_STUN_ATTR_SOURCE_ADDRESS = 0x0004
 _STUN_ATTR_CHANGED_ADDRESS = 0x0005
 _STUN_ATTR_XOR_MAPPED_ADDRESS = 0x0020
+_STUN_ATTR_RESPONSE_ORIGIN = 0x802B
 _STUN_ATTR_OTHER_ADDRESS = 0x802C
 _STUN_CHANGE_IP_PORT = 0x06
 _STUN_CHANGE_PORT = 0x02
@@ -777,7 +779,7 @@ def _parse_stun_message(data: bytes, expected_tid: bytes):
         return {"error": True}
     if msg_type != _STUN_BINDING_RESPONSE:
         return None
-    mapped = xor_mapped = other = changed = None
+    mapped = xor_mapped = other = changed = response_origin = source_addr = None
     offset = 20
     while offset + 4 <= end:
         attr_type, attr_len = struct.unpack("!HH", data[offset : offset + 4])
@@ -794,11 +796,20 @@ def _parse_stun_message(data: bytes, expected_tid: bytes):
             other = _decode_stun_ipv4_attr(value, xor_cookie=False)
         elif attr_type == _STUN_ATTR_CHANGED_ADDRESS:
             changed = _decode_stun_ipv4_attr(value, xor_cookie=False)
+        elif attr_type == _STUN_ATTR_RESPONSE_ORIGIN:
+            response_origin = _decode_stun_ipv4_attr(value, xor_cookie=False)
+        elif attr_type == _STUN_ATTR_SOURCE_ADDRESS:
+            source_addr = _decode_stun_ipv4_attr(value, xor_cookie=False)
         offset = val_start + ((attr_len + 3) & ~3)
     resolved_mapped = xor_mapped or mapped
     if not resolved_mapped:
         return None
-    return {"error": False, "mapped": resolved_mapped, "other": other or changed}
+    return {
+        "error": False,
+        "mapped": resolved_mapped,
+        "other": other or changed,
+        "origin": response_origin or source_addr,
+    }
 
 
 def _local_ipv4_for(target_ip: str, target_port: int):
@@ -874,7 +885,13 @@ def _classify_nat(is_direct_ip: bool, mapping: str, filtering: str):
 
 
 def _detect_nat_on_socket(
-    send_fn, recv_fn, primary_ip: str, primary_port: int, local_endpoint=None, timeout: float = 1.0
+    send_fn,
+    recv_fn,
+    primary_ip: str,
+    primary_port: int,
+    local_endpoint=None,
+    timeout: float = 1.0,
+    allow_stun_origin: bool = False,
 ):
     """Run RFC 5780 discovery (filtering before mapping to avoid pinhole contamination)."""
     test1 = _stun_exchange(send_fn, recv_fn, primary_ip, primary_port, 0, attempts=2, timeout=timeout)
@@ -883,16 +900,32 @@ def _detect_nat_on_socket(
     mapped_1 = test1["mapped"]
     other = test1["other"]
     rtt_ms = test1["rtt_ms"]
+    primary_origin = test1["origin"] or (primary_ip, primary_port)
     if not other or other[0] == primary_ip or other[1] == primary_port:
         return {"status": "no_other", "mapped": mapped_1, "rtt_ms": rtt_ms}
     alt_ip, alt_port = other
+
+    def _changed_ip_and_port(resp):
+        sender = resp["sender"]
+        if sender[0] != primary_ip and sender[1] != primary_port:
+            return True
+        if allow_stun_origin and resp["origin"]:
+            return resp["origin"][0] != primary_origin[0] and resp["origin"][1] != primary_origin[1]
+        return False
+
+    def _changed_port(resp):
+        if resp["sender"][1] != primary_port:
+            return True
+        if allow_stun_origin and resp["origin"]:
+            return resp["origin"][1] != primary_origin[1]
+        return False
 
     # Filtering tests MUST run before sending any packet to alt_ip so we do not open a pinhole.
     filter2 = _stun_exchange(
         send_fn, recv_fn, primary_ip, primary_port, _STUN_CHANGE_IP_PORT, attempts=2, timeout=timeout
     )
     if filter2:
-        if filter2["error"] or filter2["sender"][0] == primary_ip or filter2["sender"][1] == primary_port:
+        if filter2["error"] or not _changed_ip_and_port(filter2):
             return {"status": "unsupported_change", "mapped": mapped_1, "rtt_ms": rtt_ms}
         filtering = "endpoint_independent"
     else:
@@ -900,7 +933,7 @@ def _detect_nat_on_socket(
             send_fn, recv_fn, primary_ip, primary_port, _STUN_CHANGE_PORT, attempts=2, timeout=timeout
         )
         if filter3:
-            if filter3["error"] or filter3["sender"][1] == primary_port:
+            if filter3["error"] or not _changed_port(filter3):
                 return {"status": "unsupported_change", "mapped": mapped_1, "rtt_ms": rtt_ms}
             filtering = "address_dependent"
         else:
@@ -995,7 +1028,13 @@ def _probe_stun_nat(stun_servers, socks5_relay=None, timeout: float = 1.0):
                     return _unpack_socks5_udp(raw)
 
                 result = _detect_nat_on_socket(
-                    send_relay, recv_relay, primary_ip, port, None, timeout=timeout
+                    send_relay,
+                    recv_relay,
+                    primary_ip,
+                    port,
+                    None,
+                    timeout=timeout,
+                    allow_stun_origin=True,
                 )
 
         if result["status"] == "ok":
@@ -1017,11 +1056,21 @@ def _format_nat_result(result: dict):
             result["level"],
             f"UDP / NAT：{result['label']} [{result['detail']}，公网映射 {ip}:{port}，STUN {result['rtt_ms']} ms]",
         )
-    if status in ("no_other", "unsupported_change"):
+    if status == "no_other":
         ip, port = result["mapped"]
+        server = result.get("server")
+        suffix = f"（{server}）" if server else ""
         return (
             "warning",
-            f"UDP / NAT：UDP 可用（公网映射 {ip}:{port}，STUN {result['rtt_ms']} ms），但 STUN 服务器不支持 RFC 5780 过滤测试，无法判定 NAT 类型",
+            f"UDP / NAT：UDP 可用（公网映射 {ip}:{port}，STUN {result['rtt_ms']} ms），但 STUN 服务器{suffix}未返回 OTHER-ADDRESS，无法判定 NAT 类型",
+        )
+    if status == "unsupported_change":
+        ip, port = result["mapped"]
+        server = result.get("server")
+        suffix = f"（{server}）" if server else ""
+        return (
+            "warning",
+            f"UDP / NAT：UDP 可用（公网映射 {ip}:{port}，STUN {result['rtt_ms']} ms），但 CHANGE-REQUEST 响应源地址未变化{suffix}（STUN 服务器不支持或 SOCKS5 中继未透传源地址），无法判定 NAT 类型",
         )
     return "warning", "UDP / NAT：UDP Blocked（所有 STUN 服务器均无响应或 UDP 被拦截）"
 

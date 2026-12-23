@@ -121,24 +121,40 @@ class MockStunServer:
                 if self.mode == "legacy_rfc3489":
                     attrs = _stun_addr_attr(0x0001, mapped_ip, mapped_port, xor_cookie=False)
                     attrs += _stun_addr_attr(0x0005, "127.0.0.2", self.alt_port, xor_cookie=False)
+                    origin_attr = 0x0004
                 else:
                     attrs = _stun_addr_attr(0x0020, mapped_ip, mapped_port, xor_cookie=True)
                     if self.mode != "no_other":
                         attrs += _stun_addr_attr(
                             0x802C, "127.0.0.2", self.alt_port, xor_cookie=False
                         )
-                reply = _stun_response(tid, attrs)
+                    origin_attr = 0x802B
                 if change == 0x06:
                     if self.mode == "broken_ignore_change":
+                        origin_ep = dst_ep
+                        reply = _stun_response(
+                            tid, attrs + _stun_addr_attr(origin_attr, origin_ep[0], origin_ep[1])
+                        )
                         sock.sendto(reply, peer)
                     elif self.mode == "error_on_change":
                         sock.sendto(_stun_response(tid, b"", msg_type=0x0111), peer)
                     elif self.mode in ("open_internet", "full_cone", "legacy_rfc3489"):
-                        self.sockets[("127.0.0.2", self.alt_port)].sendto(reply, peer)
+                        origin_ep = ("127.0.0.2", self.alt_port)
+                        reply = _stun_response(
+                            tid, attrs + _stun_addr_attr(origin_attr, origin_ep[0], origin_ep[1])
+                        )
+                        self.sockets[origin_ep].sendto(reply, peer)
                 elif change == 0x02:
                     if self.mode == "restricted_cone":
-                        self.sockets[("127.0.0.1", self.alt_port)].sendto(reply, peer)
+                        origin_ep = ("127.0.0.1", self.alt_port)
+                        reply = _stun_response(
+                            tid, attrs + _stun_addr_attr(origin_attr, origin_ep[0], origin_ep[1])
+                        )
+                        self.sockets[origin_ep].sendto(reply, peer)
                 else:
+                    reply = _stun_response(
+                        tid, attrs + _stun_addr_attr(origin_attr, dst_ep[0], dst_ep[1])
+                    )
                     sock.sendto(reply, peer)
 
     def __enter__(self):
@@ -230,6 +246,7 @@ class MockSocks5Server:
         udp_enabled=True,
         unspecified_bind=True,
         v4_mapped_udp=False,
+        rewrite_udp_source=False,
     ):
         self.username = username
         self.password = password
@@ -237,6 +254,7 @@ class MockSocks5Server:
         self.udp_enabled = udp_enabled
         self.unspecified_bind = unspecified_bind
         self.v4_mapped_udp = v4_mapped_udp
+        self.rewrite_udp_source = rewrite_udp_source
         self._stop = threading.Event()
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -345,6 +363,7 @@ class MockSocks5Server:
                 b"\x05\x00\x00\x01" + bind_bytes + struct.pack("!H", relay_port)
             )
             client_peer = None
+            last_dst = None
             while not self._stop.is_set():
                 r, _, _ = select.select([tcp_conn, relay_client, relay_upstream], [], [], 0.1)
                 if tcp_conn in r:
@@ -356,9 +375,12 @@ class MockSocks5Server:
                     unpacked = network._unpack_socks5_udp(packet)
                     if unpacked:
                         dst_host, dst_port, payload = unpacked
+                        last_dst = (dst_host, dst_port)
                         relay_upstream.sendto(payload, (dst_host, dst_port))
                 if relay_upstream in r and client_peer is not None:
                     payload, (src_ip, src_port) = relay_upstream.recvfrom(4096)
+                    if self.rewrite_udp_source and last_dst is not None:
+                        src_ip, src_port = last_dst
                     if self.v4_mapped_udp:
                         addr = struct.pack("!12s4s", b"\x00" * 10 + b"\xff\xff", socket.inet_aton(src_ip))
                         header = b"\x00\x00\x00\x04" + addr + struct.pack("!H", src_port)
@@ -570,9 +592,13 @@ class DiagnoseTests(unittest.TestCase):
             self.assertIn("UDP Blocked", text)
 
     def test_socks5_udp_associate_stun_handles_unspecified_bind_and_v4_mapped(self):
-        for unspecified, v4_mapped in ((True, False), (False, True)):
+        for unspecified, v4_mapped, rewrite_src in (
+            (True, False, False),
+            (False, True, False),
+            (True, False, True),
+        ):
             with (
-                self.subTest(unspecified=unspecified, v4_mapped=v4_mapped),
+                self.subTest(unspecified=unspecified, v4_mapped=v4_mapped, rewrite_src=rewrite_src),
                 MockStunServer("full_cone") as stun,
                 MockSocks5Server(
                     username="u",
@@ -580,12 +606,25 @@ class DiagnoseTests(unittest.TestCase):
                     udp_enabled=True,
                     unspecified_bind=unspecified,
                     v4_mapped_udp=v4_mapped,
+                    rewrite_udp_source=rewrite_src,
                 ) as socks,
             ):
                 with network._socks5_udp_associate("127.0.0.1", socks.port, "u", "p", 3.0) as relay:
                     result = network._probe_stun_nat([stun.primary], socks5_relay=relay, timeout=0.2)
                 self.assertEqual(result["status"], "ok")
                 self.assertIn("Full Cone NAT", result["label"])
+
+        # Even when SOCKS5 rewrites UDP source headers, a broken STUN server whose
+        # RESPONSE-ORIGIN stays on primary must still be rejected (no false Full Cone).
+        with (
+            MockStunServer("broken_ignore_change") as broken,
+            MockSocks5Server(
+                username="u", password="p", udp_enabled=True, rewrite_udp_source=True
+            ) as socks,
+        ):
+            with network._socks5_udp_associate("127.0.0.1", socks.port, "u", "p", 3.0) as relay:
+                result = network._probe_stun_nat([broken.primary], socks5_relay=relay, timeout=0.2)
+            self.assertEqual(result["status"], "unsupported_change")
 
     def test_https_tls_in_tls_echo_and_chunked_decoding(self):
         with (
