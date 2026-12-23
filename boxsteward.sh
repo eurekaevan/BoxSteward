@@ -382,7 +382,7 @@ usage() {
   backup [文件路径]    私密配置备份（默认 /var/backups/sing-box-deploy）
   restore [备份路径]   校验后恢复配置、凭据、证书和跳跃设置；不替换内核
   uninstall            备份后卸载；非交互需 UNINSTALL_CONFIRM=YES
-  set-sni              修改 SNI；非交互使用 NEW_REALITY_DOMAIN、NEW_HY2_SNI、NEW_ANYTLS_SNI
+  set-sni [域名]       一次替换全部受管协议伪装站点（SNI），或用 NEW_SNI / NEW_REALITY_DOMAIN / NEW_*_SNI 指定
   set-credentials      修改凭据；可传 NEW_UUID、NEW_HY2_PASS、NEW_HY2_OBFS_PASS、NEW_ANYTLS_PASS
   migrate-identities   暂存四身份迁移，保留原 main 自动分流
   rotate-identity 身份 [协议]  暂存指定身份的新凭据，不更换共享密钥
@@ -666,7 +666,7 @@ public_ipv4() {
 reality_target_supported() {
   local domain="$1" output
   output="$(timeout 12 openssl s_client -connect "${domain}:443" \
-    -servername "$domain" -tls1_3 -alpn h2 -verify_hostname "$domain" \
+    -servername "$domain" -tls1_3 -alpn h2,http/1.1 -verify_hostname "$domain" \
     -verify_return_error </dev/null 2>&1)" || return 1
   grep -qi 'Verify return code: 0 (ok)' <<< "$output" || return 1
   grep -qi 'ALPN protocol: h2' <<< "$output"
@@ -1750,15 +1750,44 @@ set_node() {
         fi
       fi ;;
     sni)
-      REALITY_DOMAIN="${NEW_REALITY_DOMAIN:-$REALITY_DOMAIN}"; HY2_SNI="${NEW_HY2_SNI:-$HY2_SNI}"
-      if [[ -n "$TUIC_PORT" ]]; then TUIC_SNI="${NEW_TUIC_SNI:-$TUIC_SNI}"; fi
-      if [[ -n "$ANYTLS_PORT" ]]; then ANYTLS_SNI="${NEW_ANYTLS_SNI:-$ANYTLS_SNI}"; fi
-      if [[ -t 0 ]]; then
-        read -r -p "Reality SNI/握手域名 [$REALITY_DOMAIN]：" answer; REALITY_DOMAIN="${answer:-$REALITY_DOMAIN}"
-        read -r -p "Hysteria2 SNI [$HY2_SNI]：" answer; HY2_SNI="${answer:-$HY2_SNI}"
-        if [[ -n "$TUIC_PORT" ]]; then read -r -p "TUIC SNI [$TUIC_SNI]：" answer; TUIC_SNI="${answer:-$TUIC_SNI}"; fi
-        if [[ -n "$ANYTLS_PORT" ]]; then
-          read -r -p "AnyTLS SNI [$ANYTLS_SNI]：" answer; ANYTLS_SNI="${answer:-$ANYTLS_SNI}"
+      local unified_sni="${2:-${NEW_SNI:-}}"
+      if [[ -n "$unified_sni" ]]; then
+        if [[ -n "$VLESS_PORT" ]]; then REALITY_DOMAIN="${NEW_REALITY_DOMAIN:-$unified_sni}"; fi
+        if [[ -n "$HY2_PORT" ]]; then HY2_SNI="${NEW_HY2_SNI:-$unified_sni}"; fi
+        if [[ -n "$TUIC_PORT" ]]; then TUIC_SNI="${NEW_TUIC_SNI:-$unified_sni}"; fi
+        if [[ -n "$ANYTLS_PORT" ]]; then ANYTLS_SNI="${NEW_ANYTLS_SNI:-$unified_sni}"; fi
+      else
+        if [[ -n "$VLESS_PORT" ]]; then REALITY_DOMAIN="${NEW_REALITY_DOMAIN:-$REALITY_DOMAIN}"; fi
+        if [[ -n "$HY2_PORT" ]]; then HY2_SNI="${NEW_HY2_SNI:-$HY2_SNI}"; fi
+        if [[ -n "$TUIC_PORT" ]]; then TUIC_SNI="${NEW_TUIC_SNI:-$TUIC_SNI}"; fi
+        if [[ -n "$ANYTLS_PORT" ]]; then ANYTLS_SNI="${NEW_ANYTLS_SNI:-$ANYTLS_SNI}"; fi
+        if [[ -t 0 ]]; then
+          ui info '当前各协议伪装站点（SNI）：'
+          if [[ -n "$VLESS_PORT" ]]; then ui muted "  VLESS Reality：$REALITY_DOMAIN"; fi
+          if [[ -n "$HY2_PORT" ]]; then ui muted "  Hysteria2：$HY2_SNI"; fi
+          if [[ -n "$ANYTLS_PORT" ]]; then ui muted "  AnyTLS：$ANYTLS_SNI"; fi
+          if [[ -n "$TUIC_PORT" ]]; then ui muted "  TUIC：$TUIC_SNI"; fi
+          read -r -p '统一新伪装站点（直接回车改为逐协议修改，0 返回）：' answer || return 0
+          [[ "$answer" != 0 ]] || return 0
+          if [[ -n "$answer" ]]; then
+            if [[ -n "$VLESS_PORT" ]]; then REALITY_DOMAIN="$answer"; fi
+            if [[ -n "$HY2_PORT" ]]; then HY2_SNI="$answer"; fi
+            if [[ -n "$TUIC_PORT" ]]; then TUIC_SNI="$answer"; fi
+            if [[ -n "$ANYTLS_PORT" ]]; then ANYTLS_SNI="$answer"; fi
+          else
+            if [[ -n "$VLESS_PORT" ]]; then
+              read -r -p "Reality SNI/握手域名 [$REALITY_DOMAIN]：" answer; REALITY_DOMAIN="${answer:-$REALITY_DOMAIN}"
+            fi
+            if [[ -n "$HY2_PORT" ]]; then
+              read -r -p "Hysteria2 SNI [$HY2_SNI]：" answer; HY2_SNI="${answer:-$HY2_SNI}"
+            fi
+            if [[ -n "$TUIC_PORT" ]]; then
+              read -r -p "TUIC SNI [$TUIC_SNI]：" answer; TUIC_SNI="${answer:-$TUIC_SNI}"
+            fi
+            if [[ -n "$ANYTLS_PORT" ]]; then
+              read -r -p "AnyTLS SNI [$ANYTLS_SNI]：" answer; ANYTLS_SNI="${answer:-$ANYTLS_SNI}"
+            fi
+          fi
         fi
       fi ;;
     credentials)
@@ -1803,8 +1832,8 @@ set_node() {
   check_configuration
   begin_transaction update "$CONFIG" "$APP/client" "$APP/tls" "$APP/firewall-owned.json" "$APP/hopping.json" "$HOP_UNIT_FILE"
   if [[ "$mode" == sni ]]; then
-    [[ "$REALITY_DOMAIN" == "$old_reality" ]] || check_reality_target "$REALITY_DOMAIN"
-    [[ "$HY2_SNI" == "$old_sni" ]] || make_hy2_certificate
+    if [[ -n "$VLESS_PORT" && "$REALITY_DOMAIN" != "$old_reality" ]]; then check_reality_target "$REALITY_DOMAIN"; fi
+    if [[ -n "$HY2_PORT" && "$HY2_SNI" != "$old_sni" ]]; then make_hy2_certificate; fi
     if [[ -n "$ANYTLS_PORT" && "$ANYTLS_SNI" != "$old_anytls_sni" ]]; then make_tls_certificate anytls "$ANYTLS_SNI"; fi
     if [[ -n "$TUIC_PORT" && "$TUIC_SNI" != "$old_tuic_sni" ]]; then make_tls_certificate tuic "$TUIC_SNI"; fi
   elif [[ "$mode" == add-tuic || "$mode" == regenerate-tuic ]]; then
@@ -2729,6 +2758,7 @@ main_menu() {
     '生成 / 重新生成协议' @protocol_creation_menu \
     '防火墙状态 / 详情 / 开关' @firewall_menu \
     '续期托管自签证书（应用后重导客户端）' renew-certs \
+    '一键替换全部节点伪装站点（SNI）' set-sni \
     '日志级别（默认 warn，保护访问隐私）' set-log-level
 }
 
@@ -2750,7 +2780,7 @@ case "${1:-menu}" in
   restore) restore_backup "${2:-}" ;;
   uninstall) uninstall_cmd ;;
   hopping-runtime) hopping_runtime "${2:-validate}" ;;
-  set-sni) stage_changes set_node sni ;;
+  set-sni) stage_changes set_node sni "${2:-}" ;;
   set-credentials) stage_changes set_node credentials ;;
   migrate-identities) stage_changes change_identity migrate ;;
   rotate-identity)

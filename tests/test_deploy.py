@@ -4293,6 +4293,86 @@ set -- diagnose
         self.assertEqual((self.app / 'manager.sh').read_bytes(), original_manager)
         self.assertFalse((self.app / '.manager.sh.tmp').exists())
 
+    def test_set_sni_replaces_all_protocols_at_once_cli_env_interactive_and_subset(self):
+        # Full 4-protocol managed installation with fixed identities.
+        self.setup_firewall('none')
+        r = self.run_bash(
+            self.isolated_install_body() + 'fresh_install',
+            **{**self.install_environment(), 'ANYTLS_PORT_REQUEST': '8443', 'TUIC_PORT_REQUEST': '10443'},
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        before_config = json.loads(self.config.read_text())
+        old_certs = {name: (self.app / f'tls/{name}.crt').read_bytes() for name in ('hy2', 'anytls', 'tuic')}
+
+        # 1. One-shot CLI positional domain stages all 4 protocols at once.
+        stub = 'check_reality_target() { printf "%s\\n" "$1" >> "$TEST_ROOT/reality-checked.txt"; }\n'
+        r = self.run_bash(stub + 'stage_changes set_node sni mirrors.ocf.berkeley.edu')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # Live config remains untouched until apply.
+        self.assertEqual(json.loads(self.config.read_text()), before_config)
+        self.assertEqual((self.root / 'reality-checked.txt').read_text().splitlines(), ['mirrors.ocf.berkeley.edu'])
+        pending = json.loads((self.app / 'pending/config.json').read_text())
+        for inbound in pending['inbounds']:
+            self.assertEqual(inbound['tls']['server_name'], 'mirrors.ocf.berkeley.edu')
+            if inbound['type'] == 'vless':
+                self.assertEqual(inbound['tls']['reality']['handshake']['server'], 'mirrors.ocf.berkeley.edu')
+        for name in ('hy2', 'anytls', 'tuic'):
+            cert_path = self.app / f'pending/tls/{name}.crt'
+            self.assertNotEqual(cert_path.read_bytes(), old_certs[name])
+            verify = subprocess.run(
+                ['openssl', 'verify', '-CAfile', str(cert_path), '-verify_hostname', 'mirrors.ocf.berkeley.edu', str(cert_path)],
+                capture_output=True,
+            )
+            self.assertEqual(verify.returncode, 0, verify.stderr)
+
+        # Apply updates live config, certificates and exported client nodes.
+        r = self.run_bash('apply_changes')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        live = json.loads(self.config.read_text())
+        self.assertEqual([i['tls']['server_name'] for i in live['inbounds']], ['mirrors.ocf.berkeley.edu'] * 4)
+
+        # 2. NEW_SNI env var sets all protocols while allowing per-protocol override.
+        r = self.run_bash(
+            stub + 'stage_changes set_node sni',
+            NEW_SNI='all.example.com',
+            NEW_HY2_SNI='hy2-only.example.com',
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        pending = json.loads((self.app / 'pending/config.json').read_text())
+        by_type = {i['type']: i['tls']['server_name'] for i in pending['inbounds']}
+        self.assertEqual(
+            by_type,
+            {
+                'vless': 'all.example.com',
+                'hysteria2': 'hy2-only.example.com',
+                'anytls': 'all.example.com',
+                'tuic': 'all.example.com',
+            },
+        )
+        r = self.run_bash('discard_pending', DISCARD_CONFIRM='YES')
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        # 3. Interactive mode: single domain input replaces all 4 protocols; 0 cancels cleanly.
+        r = self.run_terminal(stub + 'stage_changes set_node sni', '0\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.app / 'pending').exists())
+
+        r = self.run_terminal(stub + 'stage_changes set_node sni', 'interactive.example.com\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        pending = json.loads((self.app / 'pending/config.json').read_text())
+        self.assertEqual([i['tls']['server_name'] for i in pending['inbounds']], ['interactive.example.com'] * 4)
+        r = self.run_bash('discard_pending', DISCARD_CONFIRM='YES')
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        # 4. Subset of protocols (remove HY2 and AnyTLS, leaving only VLESS + TUIC) still works.
+        subset = json.loads(self.config.read_text())
+        subset['inbounds'] = [i for i in subset['inbounds'] if i['type'] in ('vless', 'tuic')]
+        self.config.write_text(json.dumps(subset))
+        r = self.run_bash(stub + 'stage_changes set_node sni subset.example.com')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        pending = json.loads((self.app / 'pending/config.json').read_text())
+        self.assertEqual([i['tls']['server_name'] for i in pending['inbounds']], ['subset.example.com', 'subset.example.com'])
+
 
 if __name__ == '__main__':
     unittest.main()

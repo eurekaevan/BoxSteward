@@ -289,10 +289,14 @@ YAML 使用证书指纹校验（`skip-cert-verify: false`）；JSON 内嵌证书
 # 修改端口（未指定的端口保留当前值）
 sudo VLESS_PORT=8443 bash boxsteward.sh set-ports
 
-# 修改 SNI
+# 一次替换全部受管协议（VLESS Reality / Hysteria2 / AnyTLS / TUIC）的伪装站点（SNI）
+sudo bash boxsteward.sh set-sni mirrors.ocf.berkeley.edu
+
+# 也可通过 NEW_SNI 统一指定，或按协议单独覆盖（应用后需重导客户端节点）
 sudo NEW_REALITY_DOMAIN=www.example.com \
   NEW_HY2_SNI=www.example.com \
   NEW_ANYTLS_SNI=www.example.com \
+  NEW_TUIC_SNI=www.example.com \
   bash boxsteward.sh set-sni
 
 # 仅轮换一个身份。省略协议将轮换该身份的所有协议，apply 后对应旧凭据失效
@@ -529,6 +533,7 @@ sudo UNINSTALL_CONFIRM=YES bash boxsteward.sh uninstall
 
 | 变量 | 说明 |
 | --- | --- |
+| `NEW_SNI` | 一次统一修改全部受管协议的 SNI（可与 `NEW_REALITY_DOMAIN` / `NEW_*_SNI` 组合覆盖单项） |
 | `NEW_REALITY_DOMAIN` | 修改 Reality SNI / 握手域名 |
 | `NEW_HY2_SNI` | 修改 Hysteria2 SNI |
 | `NEW_ANYTLS_SNI` | 修改 AnyTLS SNI |

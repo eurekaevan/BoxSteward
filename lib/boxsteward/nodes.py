@@ -1047,7 +1047,7 @@ def run():
         mode = sys.argv[2]
         compat = identities.validate(c) if fixed else False
         e = context
-        if mode in ("ports", "sni", "credentials", "rotate") and (not v or not h):
+        if mode in ("ports", "credentials", "rotate") and (not v or not h):
             sys.exit("此批量快捷操作需要 VLESS 和 HY2；请通过协议子菜单逐项修改已有入站。")
         if mode in ("regenerate-vless", "regenerate-hysteria2", "bbr") and not (
             v if mode == "regenerate-vless" else h
@@ -1102,36 +1102,33 @@ def run():
             if a:
                 a["listen_port"] = int(e["ANYTLS_PORT"])
         elif mode == "sni":
-            for key in ("REALITY_DOMAIN", "HY2_SNI"):
+            if not any((v, h, a, u)):
+                sys.exit("配置中不存在可批量修改 SNI 的受管协议。")
+            if v:
+                validate_server_name(e["REALITY_DOMAIN"], "REALITY_DOMAIN")
+                v.setdefault("tls", {})["server_name"] = e["REALITY_DOMAIN"]
+                reality = v["tls"].get("reality") or {}
+                if reality.get("enabled"):
+                    reality.setdefault("handshake", {})["server"] = e["REALITY_DOMAIN"]
+            for item, key, stem, label in (
+                (h, "HY2_SNI", "hy2", "HY2"),
+                (u, "TUIC_SNI", "tuic", "TUIC"),
+                (a, "ANYTLS_SNI", "anytls", "AnyTLS"),
+            ):
+                if not item:
+                    continue
                 validate_server_name(e[key], key)
-            v["tls"]["server_name"] = e["REALITY_DOMAIN"]
-            v["tls"]["reality"]["handshake"]["server"] = e["REALITY_DOMAIN"]
-            if e["HY2_SNI"] != h["tls"].get("server_name", ""):
-                for key, name in [("certificate_path", "hy2.crt"), ("key_path", "hy2.key")]:
-                    if pathlib.Path(h["tls"][key]).absolute() != (app / "tls" / name).absolute():
-                        sys.exit("HY2 证书由外部路径管理，请先手动处理证书再修改 SNI。")
-            h["tls"]["server_name"] = e["HY2_SNI"]
-            if u:
-                if e["TUIC_SNI"] != u["tls"].get("server_name", ""):
-                    for key, name in [("certificate_path", "tuic.crt"), ("key_path", "tuic.key")]:
+                tls = item.get("tls") or {}
+                if e[key] != tls.get("server_name", ""):
+                    for field, ext in (("certificate_path", ".crt"), ("key_path", ".key")):
+                        path_value = tls.get(field)
                         if (
-                            pathlib.Path(u["tls"][key]).absolute()
-                            != (app / "tls" / name).absolute()
+                            not path_value
+                            or pathlib.Path(path_value).absolute()
+                            != (app / "tls" / (stem + ext)).absolute()
                         ):
-                            sys.exit("TUIC 证书由外部路径管理。")
-                u["tls"]["server_name"] = e["TUIC_SNI"]
-            if a:
-                if e["ANYTLS_SNI"] != a["tls"]["server_name"]:
-                    for key, name in [
-                        ("certificate_path", "anytls.crt"),
-                        ("key_path", "anytls.key"),
-                    ]:
-                        if (
-                            pathlib.Path(a["tls"][key]).absolute()
-                            != (app / "tls" / name).absolute()
-                        ):
-                            sys.exit("AnyTLS 证书由外部路径管理，请先手动处理证书再修改 SNI。")
-                a["tls"]["server_name"] = e["ANYTLS_SNI"]
+                            sys.exit(f"{label} 证书由外部路径管理，请先手动处理证书再修改 SNI。")
+                item.setdefault("tls", {})["server_name"] = e[key]
         elif mode in ("credentials", "rotate"):
             primary(v)["uuid"] = str(uuid.UUID(e["UUID"]))
             if not e["HY2_PASS"] or not e["HY2_OBFS_PASS"]:
