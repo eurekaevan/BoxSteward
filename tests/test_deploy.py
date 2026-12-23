@@ -32,7 +32,6 @@ class DeployTests(unittest.TestCase):
         source = source.replace('/etc/systemd/system/sing-box-hopping.service',str(self.root/'units/sing-box-hopping.service'))
         source = source.replace('/var/backups/sing-box-deploy',str(self.root/'backups'))
         self.lib = self.root / 'lib.sh'
-        self.lib.write_text(source)
         # Modules use the same isolated paths as the Bash orchestration fixture.
         for module in (SCRIPT.parent/'lib').rglob('*.py'):
             target = self.root/'lib'/module.relative_to(SCRIPT.parent/'lib')
@@ -77,6 +76,15 @@ else: sys.exit(1)
         tool.chmod(0o700)
         for name in ('ufw','firewall-cmd','nft','iptables'):
             (inactive/name).symlink_to(tool)
+        source += """
+legacy_jsons() {
+  python_module configuration generate
+  python3 "%s" "$CONFIG" "$APP"
+  check_configuration
+  node_config export
+}
+""" % SCRIPT.with_name("tests").joinpath("legacy.py")
+        self.lib.write_text(source)
         self.prelude = f'''source {self.lib}
 export PATH={inactive}:"$PATH"
 BIN={self.bin}
@@ -334,13 +342,13 @@ ss() { :; }
 public_ipv4() { :; }
 check_reality_target() { :; }
 install_sing_box_official() { :; }
-download_rules() { die 'injected download failure'; }
+new_credentials() { die 'injected credential failure'; }
 fresh_install
 '''
         for _ in range(2):
             result = self.run_bash(body)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn('injected download failure', result.stderr)
+            self.assertIn('injected credential failure', result.stderr)
             self.assertNotIn('No such file or directory', result.stderr)
             self.assertFalse(self.config.parent.exists())
             self.assertFalse(self.app.exists())
@@ -487,7 +495,7 @@ export GOOGLE_SOCKS_HOST=localhost GOOGLE_SOCKS_PORT=1081 GOOGLE_SOCKS_USER=user
 export OTHER_SOCKS_HOST=localhost OTHER_SOCKS_PORT=1082 OTHER_SOCKS_USER=user OTHER_SOCKS_PASS=other-secret
 new_credentials
 make_hy2_certificate
-write_jsons
+legacy_jsons
 show_node_details
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -2139,7 +2147,7 @@ if [[ -n "$TUIC_PORT" ]]; then
   TUIC_SNI="$REALITY_DOMAIN"
   make_tls_certificate tuic "$TUIC_SNI"
 fi
-write_jsons
+legacy_jsons
 ''', ANYTLS_PORT='10443' if anytls else '', TUIC_PORT='11443' if tuic else '', **env)
         self.assertEqual(result.returncode, 0, result.stderr)
         # The generated configuration references these downloaded bootstrap resources.
@@ -2499,12 +2507,118 @@ check_socks() { :; }
 public_ipv4() { export SERVER_IP=8.8.8.8; }
 check_reality_target() { :; }
 install_sing_box_official() { mkdir -p "$(dirname "$CONFIG")"; }
-download_rules() { :; }
+
 '''
 
     def install_environment(self):
         return {f'{profile}_SOCKS_{key}': value for profile in ('AI','GOOGLE','OTHER')
                 for key,value in [('HOST','proxy.example'),('PORT','1080'),('USER','user'),('PASS','secret')]}
+
+    def test_fixed_identity_matrix_and_filtered_exports(self):
+        self.setup_firewall('none')
+        r = self.run_bash(self.isolated_install_body()+'fresh_install', **self.install_environment())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cfg = json.loads(self.config.read_text())
+        route = cfg['route']
+        self.assertNotIn('rule_set', route)
+        self.assertNotIn('final', route)
+        self.assertEqual(route['rules'][-1], {'action':'reject'})
+        exits = {'google':'google-socks','ai':'ai-socks','other':'other-socks','native':'direct'}
+        self.assertEqual({r['auth_user'][0]:r['outbound'] for r in route['rules'] if 'outbound' in r}, exits)
+        self.assertEqual([r['action'] for r in route['rules'][:3]], ['reject','resolve','reject'])
+        client = self.app/'client'
+        path = client/'boxforge.json'
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        nodes = json.loads(path.read_text())['nodes']
+        self.assertEqual(len(nodes),16)
+        self.assertEqual(len({n['outbound']['tag'] for n in nodes}),16)
+        self.assertEqual(len({line.split('#')[-1] for line in (client/'nodes.txt').read_text().splitlines()}),16)
+        for item in cfg['inbounds']:
+            users = {u['name']:u for u in item['users']}
+            self.assertEqual(set(users),set(exits))
+            key = 'uuid' if item['type'] in ('tuic','vless') else 'password'
+            self.assertEqual(len({u[key] for u in users.values()}),4)
+            for n in nodes:
+                if item['type'] == n['protocol']:
+                    out = n['outbound']
+                    self.assertEqual(out[key],users[n['identity']][key])
+                    self.assertEqual(json.loads((client/(out['tag']+'.outbound.json')).read_text()),out)
+        r = self.run_bash('node_config boxforge native tuic')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(json.loads(r.stdout)['nodes'],[n for n in nodes if n['identity']=='native' and n['protocol']=='tuic'])
+        r = self.run_bash('node_config yaml all vless')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(r.stdout.count('  - name:'),4)
+        r = self.run_bash('stage_changes change_identity rotate-identity native tuic')
+        self.assertEqual(r.returncode,0,r.stderr)
+        changed = json.loads((self.app/'pending/config.json').read_text())
+        for old,new in zip(cfg['inbounds'],changed['inbounds'],strict=True):
+            for a,b in zip(old['users'],new['users'],strict=True):
+                self.assertEqual(a!=b,old['type']=='tuic' and a['name']=='native')
+        self.assertEqual(json.loads(self.config.read_text()),cfg)
+        r = self.run_bash('check_socks() { :; }; stage_changes set_socks_profile other',**self.install_environment())
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(json.loads((self.app/'pending/config.json').read_text())['route'],route)
+
+    def test_fixed_identity_legacy_migration_and_rollback(self):
+        cfg = self.managed_node(anytls=True,tuic=True)
+        self.setup_firewall('none')
+        (self.root/'active').touch()
+        r = self.run_bash('stage_changes change_identity migrate')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(json.loads(self.config.read_text()),cfg)
+        pending = self.app/'pending/config.json'
+        migrated = json.loads(pending.read_text())
+        for old,new in zip(cfg['inbounds'],migrated['inbounds'],strict=True):
+            self.assertEqual(old['users'],new['users'][:1])
+            self.assertEqual(len(new['users']),5)
+        self.assertEqual(migrated['route']['rules'][-6:],cfg['route']['rules'])
+        self.assertEqual(migrated['route']['rules'][-7],{'action':'reject','invert':True,'auth_user':['main']})
+        self.assertEqual(migrated['route']['rule_set'],cfg['route']['rule_set'])
+        r = self.run_bash('stage_changes change_identity migrate')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(json.loads(pending.read_text()),migrated)
+        (self.root/'fail-restart').touch()
+        r = self.run_bash('apply_changes')
+        self.assertNotEqual(r.returncode,0)
+        self.assertEqual(json.loads(self.config.read_text()),cfg)
+        self.assertEqual(json.loads(pending.read_text()),migrated)
+        r = self.run_bash('apply_changes')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(len(json.loads((self.app/'client/boxforge.json').read_text())['nodes']),20)
+        r = self.run_bash('node_config json main')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(len(json.loads(r.stdout)['outbounds']),4)
+
+    def test_fixed_identity_rotation_and_backup(self):
+        self.setup_firewall('none')
+        r = self.run_bash(self.isolated_install_body()+'fresh_install', **self.install_environment())
+        self.assertEqual(r.returncode,0,r.stderr)
+        cfg = json.loads(self.config.read_text())
+        archive = self.root/'identity.tar.gz'
+        r = self.run_bash(f'backup_cmd "{archive}"\nstage_changes set_node rotate\napply_changes')
+        self.assertEqual(r.returncode,0,r.stderr)
+        rotated = json.loads(self.config.read_text())
+        for old,new in zip(cfg['inbounds'],rotated['inbounds'],strict=True):
+            for a,b in zip(old['users'],new['users'],strict=True):
+                self.assertEqual(a['name'],b['name'])
+                self.assertNotEqual(a,b)
+        r = self.run_bash(f'restore_backup "{archive}"')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(json.loads(self.config.read_text()),cfg)
+        r = self.run_bash('node_config links native')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(len(r.stdout.splitlines()),4)
+
+    def test_fixed_identity_reject_custom_migration(self):
+        cfg = self.managed_node()
+        cfg['route']['rules'].insert(0,{'action':'reject','port':25})
+        self.config.write_text(json.dumps(cfg))
+        r = self.run_bash('stage_changes change_identity migrate')
+        self.assertNotEqual(r.returncode,0)
+        self.assertIn('自定义路由',r.stderr)
+        self.assertFalse((self.app/'pending').exists())
+        self.assertEqual(json.loads(self.config.read_text()),cfg)
 
     def test_install_creates_management_exports_and_firewall_ledger(self):
         self.setup_firewall('none')
@@ -3969,6 +4083,215 @@ printf '%s\\n' "$SERVER_IP"
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), '1.1.1.1')
+
+    def test_diagnose_cli_exit_codes_streaming_and_menu_handling(self):
+        self.old_config()
+        dispatch = SOURCE[SOURCE.index('\ncase "${1:'):]
+        # Warnings/info only -> exit 0, no generic ERR trap output.
+        ok_stub = '''python_module() {
+  if [[ "$1" == network && "$2" == diagnose ]]; then
+    printf 'success\\0  │  Full Cone NAT\\0warning\\0  │  Symmetric NAT\\0READY\\0'
+    return 0
+  fi
+  command python3 -B "$PYTHON_ROOT/runner.py" "$@" 4< <(python_context)
+}
+set -- diagnose
+'''
+        result = self.run_bash(ok_stub + dispatch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Full Cone NAT', result.stdout)
+        self.assertIn('Symmetric NAT', result.stdout)
+        self.assertIn('未发现硬故障', result.stdout)
+        self.assertNotIn('Command failed at line', result.stderr)
+
+        # Hard error record -> exit 1 without generic Command failed line.
+        err_stub = ok_stub.replace(
+            "printf 'success\\0  │  Full Cone NAT\\0warning\\0  │  Symmetric NAT\\0READY\\0'",
+            "printf 'error\\0  │  HTTPS 代理认证失败\\0READY\\0'",
+        )
+        result = self.run_bash(err_stub + dispatch)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('HTTPS 代理认证失败', result.stderr)
+        self.assertIn('发现硬故障', result.stderr)
+        self.assertNotIn('Command failed at line', result.stderr)
+
+        # Truncated Python output without READY sentinel -> fails closed.
+        broken_stub = ok_stub.replace(
+            "printf 'success\\0  │  Full Cone NAT\\0warning\\0  │  Symmetric NAT\\0READY\\0'",
+            "printf 'info\\0  │  partial\\0'",
+        )
+        result = self.run_bash(broken_stub + dispatch)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('未完整执行', result.stderr)
+
+        # Menu treats diagnose exit 1 as diagnostic finding rather than generic operation failure.
+        child = self.root / 'diagnose-child.sh'
+        child.write_text('echo "硬故障" >&2\nexit 1\n')
+        result = self.run_terminal(f'SCRIPT_PATH="{child}"; menu_action diagnose', '\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('功能性连接诊断完成，发现硬故障', result.stderr)
+        self.assertNotIn('操作未完成', result.stderr)
+
+    def test_self_update_downloads_verifies_and_replaces_manager_atomically(self):
+        import hashlib
+        original_config = self.old_config()
+        (self.app / 'manager.sh').parent.mkdir(parents=True, exist_ok=True)
+        (self.app / 'manager.sh').write_text('#!/usr/bin/env bash\n# old manager\n')
+        (self.app / 'manager.sh').chmod(0o700)
+        manager_path = self.root / 'bin/boxsteward'
+        manager_path.parent.mkdir(parents=True, exist_ok=True)
+        manager_path.write_text(f'#!/usr/bin/env bash\n# boxsteward 管理入口\nexec bash {self.app}/manager.sh "$@"\n')
+        manager_path.chmod(0o700)
+
+        release_dir = self.root / 'remote-release'
+        release_dir.mkdir()
+        candidate = release_dir / 'boxsteward.sh'
+        candidate.write_text('#!/usr/bin/env bash\n# BUNDLED PYTHON\n# boxsteward new release\necho ok\n')
+        digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        sums = release_dir / 'SHA256SUMS'
+        sums.write_text(f'{digest}  boxsteward.sh\n')
+
+        curl_stub = f'''curl() {{
+  printf '%s\\n' "$*" >> "$TEST_ROOT/curl.log"
+  local out='' url=''
+  while (( $# )); do
+    case "$1" in
+      -o) out="$2"; shift 2 ;;
+      -w|--proto|--proto-redir|--connect-timeout|--max-time) shift 2 ;;
+      -*) shift ;;
+      *) url="$1"; shift ;;
+    esac
+  done
+  case "$url" in
+    https://github.com/*/releases/latest)
+      printf '%s' "${{MOCK_LATEST_URL:-https://github.com/eurekaevan/boxsteward/releases/tag/2026-12-23-2}}" ;;
+    https://github.com/*/releases/download/*/SHA256SUMS)
+      cp "{sums}" "$out" ;;
+    https://github.com/*/releases/download/*/boxsteward.sh)
+      cp "{candidate}" "$out" ;;
+    *) return 22 ;;
+  esac
+}}
+'''
+        old_inode = (self.app / 'manager.sh').stat().st_ino
+        result = self.run_bash(curl_stub + 'self_update')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('已更新至版本 2026-12-23-2', result.stderr)
+        self.assertEqual((self.app / 'manager.sh').read_bytes(), candidate.read_bytes())
+        self.assertNotEqual((self.app / 'manager.sh').stat().st_ino, old_inode)
+        self.assertEqual(self.config.read_bytes(), original_config)
+        self.assertFalse((self.root / 'service.log').exists())
+        self.assertFalse((self.app / '.manager.sh.tmp').exists())
+        curl_log = (self.root / 'curl.log').read_text()
+        self.assertIn('--proto =https', curl_log)
+        self.assertIn('--proto-redir =https', curl_log)
+        self.assertIn('--tlsv1.2', curl_log)
+
+        # Second run with identical SHA-256 skips rewriting cleanly.
+        same_inode = (self.app / 'manager.sh').stat().st_ino
+        result = self.run_bash(curl_stub + 'self_update')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('无需重复更新', result.stderr)
+        self.assertEqual((self.app / 'manager.sh').stat().st_ino, same_inode)
+
+        # Explicit tag skips /releases/latest lookup and downloads pinned tag directly.
+        (self.root / 'curl.log').unlink()
+        candidate.write_text('#!/usr/bin/env bash\n# BUNDLED PYTHON\n# pinned release\necho pinned\n')
+        sums.write_text(f'{hashlib.sha256(candidate.read_bytes()).hexdigest()}  boxsteward.sh\n')
+        result = self.run_bash(curl_stub + 'self_update 2026-12-23')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('已更新至版本 2026-12-23', result.stderr)
+        curl_log = (self.root / 'curl.log').read_text()
+        self.assertNotIn('/releases/latest', curl_log)
+        self.assertIn('/releases/download/2026-12-23/boxsteward.sh', curl_log)
+
+    def test_self_update_rejects_bad_checksum_unbundled_syntax_and_rolls_back(self):
+        import hashlib
+        self.old_config()
+        (self.app / 'manager.sh').parent.mkdir(parents=True, exist_ok=True)
+        original_manager = b'#!/usr/bin/env bash\n# BUNDLED PYTHON\n# original\n'
+        (self.app / 'manager.sh').write_bytes(original_manager)
+        (self.app / 'manager.sh').chmod(0o700)
+        manager_path = self.root / 'bin/boxsteward'
+        manager_path.parent.mkdir(parents=True, exist_ok=True)
+        manager_path.write_text(f'#!/usr/bin/env bash\n# boxsteward 管理入口\nexec bash {self.app}/manager.sh "$@"\n')
+        manager_path.chmod(0o700)
+
+        release_dir = self.root / 'bad-release'
+        release_dir.mkdir()
+        candidate = release_dir / 'boxsteward.sh'
+        sums = release_dir / 'SHA256SUMS'
+        curl_stub = f'''curl() {{
+  local out='' url=''
+  while (( $# )); do
+    case "$1" in
+      -o) out="$2"; shift 2 ;;
+      -w|--proto|--proto-redir|--connect-timeout|--max-time) shift 2 ;;
+      -*) shift ;;
+      *) url="$1"; shift ;;
+    esac
+  done
+  case "$url" in
+    https://github.com/*/releases/latest)
+      printf '%s' "${{MOCK_LATEST_URL:-https://github.com/eurekaevan/BoxSteward/releases/tag/2026-12-23}}" ;;
+    https://github.com/*/releases/download/*/SHA256SUMS)
+      cp "{sums}" "$out" ;;
+    https://github.com/*/releases/download/*/boxsteward.sh)
+      cp "{candidate}" "$out" ;;
+    *) return 22 ;;
+  esac
+}}
+'''
+        # 1. Checksum mismatch
+        candidate.write_text('#!/usr/bin/env bash\n# BUNDLED PYTHON\necho tampered\n')
+        sums.write_text(('0' * 64) + '  boxsteward.sh\n')
+        r = self.run_bash(curl_stub + 'self_update')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('SHA-256 校验失败', r.stderr)
+        self.assertEqual((self.app / 'manager.sh').read_bytes(), original_manager)
+
+        # 2. Multi-line or path-traversal SHA256SUMS
+        sums.write_text(('0' * 64) + '  ../boxsteward.sh\n')
+        r = self.run_bash(curl_stub + 'self_update')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('SHA256SUMS', r.stderr)
+
+        # 3. Valid hash, but missing # BUNDLED PYTHON marker (raw source script)
+        candidate.write_text('#!/usr/bin/env bash\necho unbundled\n')
+        sums.write_text(f'{hashlib.sha256(candidate.read_bytes()).hexdigest()}  boxsteward.sh\n')
+        r = self.run_bash(curl_stub + 'self_update')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('独立打包发布版本', r.stderr)
+        self.assertEqual((self.app / 'manager.sh').read_bytes(), original_manager)
+
+        # 4. Valid hash + marker, but invalid bash syntax
+        candidate.write_text('#!/usr/bin/env bash\n# BUNDLED PYTHON\nif true; then\n')
+        sums.write_text(f'{hashlib.sha256(candidate.read_bytes()).hexdigest()}  boxsteward.sh\n')
+        r = self.run_bash(curl_stub + 'self_update')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('语法校验失败', r.stderr)
+        self.assertEqual((self.app / 'manager.sh').read_bytes(), original_manager)
+
+        # 5. No releases published yet
+        r = self.run_bash(curl_stub + 'self_update', MOCK_LATEST_URL='https://github.com/eurekaevan/BoxSteward/releases')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('尚未发布', r.stderr)
+
+        # 6. Invalid tag and invalid UPDATE_REPO
+        r = self.run_bash(curl_stub + 'self_update ../evil')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('版本标签无效', r.stderr)
+        r = self.run_bash(curl_stub + 'self_update', UPDATE_REPO='bad/repo/extra')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('UPDATE_REPO 格式无效', r.stderr)
+
+        # 7. Failure during install rolls back manager.sh and removes staging tmp
+        candidate.write_text('#!/usr/bin/env bash\n# BUNDLED PYTHON\necho valid\n')
+        sums.write_text(f'{hashlib.sha256(candidate.read_bytes()).hexdigest()}  boxsteward.sh\n')
+        r = self.run_bash(curl_stub + 'mv() { return 1; }\nself_update')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual((self.app / 'manager.sh').read_bytes(), original_manager)
+        self.assertFalse((self.app / '.manager.sh.tmp').exists())
 
 
 if __name__ == '__main__':

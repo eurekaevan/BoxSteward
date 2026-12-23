@@ -59,6 +59,7 @@ DEFAULT_HY2_HOP_INTERVAL='30s'
 DEFAULT_HY2_BBR_PROFILE='standard'
 DEFAULT_SERVER_IP='' # Empty: detect the public IPv4 automatically.
 DEFAULT_LOG_LEVEL='warn' # sing-box log level; warn avoids logging visited domains by default.
+DEFAULT_UPDATE_REPO='eurekaevan/BoxSteward' # GitHub repository used by self-update.
 DEFAULT_REALITY_DOMAIN='la.mirrors.clouvider.net'
 DEFAULT_REALITY_FALLBACK_DOMAINS=(
   'www.microsoft.com'
@@ -89,6 +90,7 @@ HY2_PORT="${HY2_PORT-$DEFAULT_HY2_PORT}"
 ANYTLS_PORT="${ANYTLS_PORT-$DEFAULT_ANYTLS_PORT}"
 TUIC_PORT="${TUIC_PORT-$DEFAULT_TUIC_PORT}"
 SERVER_IP="${SERVER_IP-$DEFAULT_SERVER_IP}"
+UPDATE_REPO="${UPDATE_REPO-$DEFAULT_UPDATE_REPO}"
 # An explicit REALITY_DOMAIN pins that target; otherwise installation tries the default and fallbacks.
 REALITY_DOMAIN_REQUEST="${REALITY_DOMAIN-}"
 REALITY_DOMAIN="${REALITY_DOMAIN:-$DEFAULT_REALITY_DOMAIN}"
@@ -120,9 +122,6 @@ UNIT="sing-box.service"
 HOP_UNIT="sing-box-hopping.service"
 HOP_UNIT_FILE="/etc/systemd/system/sing-box-hopping.service"
 BACKUP_DIR="/var/backups/sing-box-deploy"
-AI_URL="https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/ai.srs"
-GOOGLE_URL="https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/google.srs"
-YOUTUBE_URL="https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/youtube.srs"
 # Per-operation transaction state.
 TEMP=""
 TRANSACTION=""
@@ -151,12 +150,12 @@ python_context_keys() {
   printf '%s\n' \
     AI_PROXY_HTTP AI_PROXY_PROTOCOL AI_PROXY_SNI AI_PROXY_TLS \
     AI_SOCKS_HOST AI_SOCKS_PASS AI_SOCKS_PORT AI_SOCKS_USER \
-    AI_URL ANYTLS_PASS ANYTLS_PORT ANYTLS_SNI APP \
+    ANYTLS_PASS ANYTLS_PORT ANYTLS_SNI APP \
     BACKUP_DIR BACKUP_KERNEL_VERSION BACKUP_SERVICE_ACTIVE BACKUP_SERVICE_ENABLED \
     CERT_WARN_DAYS CONFIG DEFAULT_HY2_HOP_INTERVAL DEFAULT_TLS_HANDSHAKE_TIMEOUT \
     FIELD_VALUE FW_CONFIG_ENDPOINTS FW_MARK FW_NFT FW_PREVIOUS_ENDPOINTS FW_RESTORE FW_SSH_MARK \
     GOOGLE_PROXY_HTTP GOOGLE_PROXY_PROTOCOL GOOGLE_PROXY_SNI GOOGLE_PROXY_TLS \
-    GOOGLE_SOCKS_HOST GOOGLE_SOCKS_PASS GOOGLE_SOCKS_PORT GOOGLE_SOCKS_USER GOOGLE_URL \
+    GOOGLE_SOCKS_HOST GOOGLE_SOCKS_PASS GOOGLE_SOCKS_PORT GOOGLE_SOCKS_USER \
     HOP_BACKEND HOP_EXCLUDE HOP_INTERVAL HOP_SPEC HOP_UNIT_FILE \
     HY2_BBR_PROFILE HY2_OBFS_PASS HY2_PASS HY2_PORT HY2_SNI \
     LIVE_APP LOG_LEVEL MANAGER NO_COLOR \
@@ -165,8 +164,8 @@ python_context_keys() {
     PROBE_SOCKS_HOST PROBE_SOCKS_PASS PROBE_SOCKS_PORT PROBE_SOCKS_USER \
     REALITY_DOMAIN REALITY_PRIVATE REALITY_PUBLIC REQUEST_SOCKS_TFO SERVER_IP SHORT_ID \
     SOCKS_PROFILE SOCKS_TFO SSH_CLIENT SSH_CONNECTION SSH_EFFECTIVE_CONFIG SSH_LISTENERS \
-    TEMP TERM TUIC_PASS TUIC_PORT TUIC_SNI TUIC_UUID UUID \
-    VLESS_NETWORK VLESS_PORT YOUTUBE_URL
+    STUN_SERVER TEMP TERM TUIC_PASS TUIC_PORT TUIC_SNI TUIC_UUID UUID \
+    VLESS_NETWORK VLESS_PORT
 }
 python_context() {
   local key
@@ -385,6 +384,10 @@ usage() {
   uninstall            备份后卸载；非交互需 UNINSTALL_CONFIRM=YES
   set-sni              修改 SNI；非交互使用 NEW_REALITY_DOMAIN、NEW_HY2_SNI、NEW_ANYTLS_SNI
   set-credentials      修改凭据；可传 NEW_UUID、NEW_HY2_PASS、NEW_HY2_OBFS_PASS、NEW_ANYTLS_PASS
+  migrate-identities   暂存四身份迁移，保留原 main 自动分流
+  rotate-identity 身份 [协议]  暂存指定身份的新凭据，不更换共享密钥
+  show-boxforge [身份] [协议]  显示结构化节点资料，all 表示全部
+  show-links [身份] [协议]  输出分享链接。show、show-json、show-yaml 也支持相同筛选
   rotate-credentials   重新生成全部节点凭据，旧节点将失效
   regenerate [协议]    单独重新生成 vless / hysteria2 / anytls / tuic 的凭据及托管证书；保留端口和 SNI
   set-tfo              开关三组代理 TFO；非交互传 SOCKS_TFO=true/false
@@ -395,6 +398,8 @@ usage() {
   show / show-json / show-yaml   查看节点参数、分享链接、JSON 或 Clash/Mihomo proxies（含密码）
   export               导出到 /var/lib/sing-box/deployment/client
   start / stop / restart / status / logs / check    服务和连接检查
+  diagnose             功能性连接诊断（Full Cone NAT / 出口 IP / 延迟 / DNS / Reality h2）；可用 STUN_SERVER 覆盖 STUN 地址
+  self-update [标签]   从 GitHub Releases 下载校验并更新已安装的 boxsteward 管理脚本（不改配置、不重启服务）；可用 UPDATE_REPO 覆盖仓库
   setup-manager        安装或更新快捷管理命令 boxsteward
 
 终端使用颜色强调状态与风险；重定向、TERM=dumb 或 NO_COLOR 时输出纯文本。
@@ -689,25 +694,6 @@ check_reality_target() {
     warn "Reality handshake target ${domain}:443 failed TLS 1.3, h2 or certificate validation; trying the next candidate."
   done
   die "No usable Reality handshake target among: ${candidates[*]}. Set REALITY_DOMAIN to a domain that supports TLS 1.3 and h2."
-}
-
-download_rules() {
-  mkdir -p "$APP/rules"
-  local name url
-  local -a entries=("$@")
-  if (( ${#entries[@]} == 0 )); then entries=(ai google youtube); fi
-  for name in "${entries[@]}"; do
-    case "$name" in
-      ai) url="$AI_URL" ;; google) url="$GOOGLE_URL" ;; youtube) url="$YOUTUBE_URL" ;;
-    esac
-    log "Downloading ${name}.srs"
-    curl -fLSs --retry 2 --connect-timeout 10 --max-time 90 \
-      "$url" -o "$TEMP/$name.srs" || die "Failed to download ${name}.srs"
-    [[ $(wc -c < "$TEMP/$name.srs") -gt 100 ]] || die "${name}.srs is too small."
-    # Header of sing-box .srs binary format is ASCII 'SRS' plus a version byte.
-    [[ "$(head -c 3 "$TEMP/$name.srs")" == SRS ]] || die "${name}.srs is not a sing-box binary ruleset."
-    install -m 0644 "$TEMP/$name.srs" "$APP/rules/$name.srs"
-  done
 }
 
 new_credentials() {
@@ -1243,7 +1229,6 @@ fresh_install() {
   [[ -z "$other_configs" ]] || die "Other JSON config files found in /etc/sing-box; refusing to merge duplicates: $other_configs"
   mkdir -p "$APP/rules" "$APP/tls" "$APP/client"
   chmod 0700 "$APP" "$APP/tls" "$APP/client"
-  download_rules ai google youtube
   new_credentials
   HY2_SNI="$REALITY_DOMAIN"
   make_hy2_certificate
@@ -1302,7 +1287,7 @@ set_socks_profile() {
 show_node_details() {
   need_root
   [[ ${CLIENT_EXPORT_FAILED:-0} != 1 ]] || return 0
-  node_config show
+  node_config show "$@"
 }
 
 # Validate the file being staged, or the complete directory used by the installed unit.
@@ -1392,6 +1377,7 @@ apply_changes() {
     staged=1
     [[ -f "$pending/base.sha256" ]] || die '待应用配置缺少原配置校验信息，请先丢弃后重新编辑。'
     [[ "$(sha256sum "$CONFIG" | cut -d ' ' -f1)" == "$(cat "$pending/base.sha256")" ]] || die '已应用配置在暂存后被其他操作修改，拒绝覆盖；请先导出并丢弃待应用修改。'
+    with_staged_app "$pending" "$pending/config.json" node_config check-identities
     with_staged_app "$pending" "$pending/config.json" check_configuration
   else
     check_configuration
@@ -1635,7 +1621,7 @@ export_client_files() {
 # Shared config reader/writer and derived client exports; client files are never inputs.
 node_config() {
   case "${1:-}" in
-    show|json|yaml|export|export-yaml)
+    show|json|yaml|export|export-yaml|boxforge|links)
       if [[ -z "${SERVER_IP:-}" && "${CLIENT_EXPORT_OPTIONAL:-0}" != 1 ]]; then
         if command -v ip >/dev/null 2>&1 || command -v curl >/dev/null 2>&1; then
           SERVER_IP="$(detect_public_ipv4)" || SERVER_IP=''
@@ -1776,6 +1762,7 @@ set_node() {
         fi
       fi ;;
     credentials)
+      log "固定身份模式下修改 other，旧单用户模式修改首个用户。HY2 混淆密码由所有身份共享。"
       UUID="${NEW_UUID:-$UUID}"; HY2_PASS="${NEW_HY2_PASS:-$HY2_PASS}"; HY2_OBFS_PASS="${NEW_HY2_OBFS_PASS:-$HY2_OBFS_PASS}"
       if [[ -n "$TUIC_PORT" ]]; then TUIC_UUID="${NEW_TUIC_UUID:-$TUIC_UUID}"; TUIC_PASS="${NEW_TUIC_PASS-$TUIC_PASS}"; fi
       if [[ -n "$ANYTLS_PORT" ]]; then ANYTLS_PASS="${NEW_ANYTLS_PASS-$ANYTLS_PASS}"; fi
@@ -1845,6 +1832,12 @@ set_node() {
   forget_socks
   unset REALITY_PRIVATE HY2_PASS HY2_OBFS_PASS ANYTLS_PASS TUIC_PASS
   if [[ ${STAGING:-0} != 1 ]]; then success '配置、客户端资料和服务已同步更新。请重新导入有变化的节点。'; fi
+}
+
+change_identity() {
+  node_config "$@"
+  check_configuration
+  export_client_files
 }
 
 export_nodes() {
@@ -1991,7 +1984,8 @@ install_manager() {
   install -d -m 0755 "$(dirname "$MANAGER")"
   if [[ "$SCRIPT_PATH" != "$APP/manager.sh" ]]; then
     python_module bundle build "$SCRIPT_PATH" "$TEMP/manager.sh"
-    install -m 0700 "$TEMP/manager.sh" "$APP/manager.sh"
+    install -m 0700 "$TEMP/manager.sh" "$APP/.manager.sh.tmp"
+    mv -f "$APP/.manager.sh.tmp" "$APP/manager.sh"
   fi
   printf '#!/usr/bin/env bash\n# boxsteward 管理入口\nexec bash %q "$@"\n' "$APP/manager.sh" > "$MANAGER"
   chmod 0700 "$MANAGER"
@@ -2001,9 +1995,80 @@ install_manager() {
 setup_manager() {
   need_root
   [[ -f "$CONFIG" ]] || die "配置文件不存在：$CONFIG"
-  begin_transaction files "$APP/manager.sh" "$MANAGER"
+  begin_transaction files "$APP/manager.sh" "$MANAGER" "$APP/.manager.sh.tmp"
   install_manager
   TRANSACTION=""
+}
+
+self_update() {
+  need_root
+  [[ -f "$CONFIG" ]] || die "配置文件不存在：$CONFIG（仅支持更新已安装部署）。"
+  command -v curl >/dev/null || die '缺少 curl，无法下载更新。'
+  command -v sha256sum >/dev/null || die '缺少 sha256sum，无法校验更新文件。'
+  [[ "$UPDATE_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ && "$UPDATE_REPO" != *..* ]] || die "UPDATE_REPO 格式无效：$UPDATE_REPO"
+  [[ ! -L "$MANAGER" && ! -L "$APP/manager.sh" ]] || die '管理入口是符号链接，拒绝覆盖。'
+  if [[ -e "$MANAGER" ]]; then
+    owns_manager "$MANAGER" '# boxsteward 管理入口' || die '该管理命令不属于本脚本，拒绝覆盖。'
+  fi
+
+  local tag="${1:-}" resolved_url release_url sums_url expected_line current_hash new_hash
+  local -a sum_lines=()
+  local -a curl_opts=(--proto '=https' --tlsv1.2 --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 60)
+
+  if [[ -z "$tag" ]]; then
+    log "正在检查 ${UPDATE_REPO} 最新 Release..."
+    resolved_url="$(curl "${curl_opts[@]}" -o /dev/null -w '%{url_effective}' "https://github.com/${UPDATE_REPO}/releases/latest")" \
+      || die "无法获取 ${UPDATE_REPO} 最新版本信息，请检查网络或手动指定版本标签。"
+    if [[ "${resolved_url,,}" != "https://github.com/${UPDATE_REPO,,}/releases/tag/"* ]]; then
+      die "仓库 ${UPDATE_REPO} 尚未发布可用的 GitHub Release。"
+    fi
+    tag="${resolved_url##*/releases/tag/}"
+    tag="${tag%%[?#]*}"
+  fi
+  [[ -n "$tag" && "$tag" =~ ^[A-Za-z0-9._-]+$ && "$tag" != *..* ]] || die "版本标签无效：$tag"
+
+  TEMP="$(mktemp -d)"
+  release_url="https://github.com/${UPDATE_REPO}/releases/download/${tag}/boxsteward.sh"
+  sums_url="https://github.com/${UPDATE_REPO}/releases/download/${tag}/SHA256SUMS"
+  log "正在下载 boxsteward ${tag} 及校验文件..."
+  curl "${curl_opts[@]}" -o "$TEMP/SHA256SUMS" "$sums_url" || die "无法下载版本 ${tag} 的 SHA256SUMS。"
+  curl "${curl_opts[@]}" -o "$TEMP/boxsteward.sh" "$release_url" || die "无法下载版本 ${tag} 的 boxsteward.sh。"
+
+  [[ -s "$TEMP/boxsteward.sh" && -s "$TEMP/SHA256SUMS" ]] || die '下载的更新文件或校验文件为空。'
+  mapfile -t sum_lines < "$TEMP/SHA256SUMS"
+  (( ${#sum_lines[@]} == 1 )) || die 'SHA256SUMS 格式不符合预期（应仅包含 boxsteward.sh 的单行摘要）。'
+  expected_line="${sum_lines[0]%$'\r'}"
+  [[ "$expected_line" =~ ^[0-9a-fA-F]{64}[[:space:]]+\*?boxsteward\.sh$ ]] || die 'SHA256SUMS 未包含有效的 boxsteward.sh SHA-256 摘要。'
+  new_hash="${expected_line%%[[:space:]]*}"
+  new_hash="${new_hash,,}"
+  printf '%s  boxsteward.sh\n' "$new_hash" > "$TEMP/SHA256SUMS.clean"
+  (cd "$TEMP" && sha256sum --check --strict "$TEMP/SHA256SUMS.clean" >/dev/null) || die 'SHA-256 校验失败，已中止更新。'
+
+  local first_line bundled_marker
+  IFS= read -r first_line < "$TEMP/boxsteward.sh" || first_line=''
+  [[ "$first_line" == '#!/usr/bin/env bash' ]] || die '下载的脚本缺少合法的 bash shebang。'
+  # Assemble the marker so bundle.py does not mistake the source script for an already bundled file.
+  printf -v bundled_marker '# %s %s' BUNDLED PYTHON
+  grep -qxF "$bundled_marker" "$TEMP/boxsteward.sh" || die '下载的脚本不是独立打包发布版本，拒绝覆盖。'
+  bash -n "$TEMP/boxsteward.sh" || die '下载的脚本语法校验失败，已中止更新。'
+
+  if [[ -f "$APP/manager.sh" && -f "$MANAGER" ]]; then
+    current_hash="$(sha256sum "$APP/manager.sh" | awk '{print tolower($1)}')"
+    if [[ "$current_hash" == "$new_hash" ]]; then
+      success "boxsteward 已是版本 ${tag}（SHA-256 一致），无需重复更新。"
+      return 0
+    fi
+  fi
+
+  begin_transaction files "$APP/manager.sh" "$MANAGER" "$APP/.manager.sh.tmp"
+  install -d -m 0700 "$APP"
+  install -d -m 0755 "$(dirname "$MANAGER")"
+  install -m 0700 "$TEMP/boxsteward.sh" "$APP/.manager.sh.tmp"
+  mv -f "$APP/.manager.sh.tmp" "$APP/manager.sh"
+  printf '#!/usr/bin/env bash\n# boxsteward 管理入口\nexec bash %q "$@"\n' "$APP/manager.sh" > "$MANAGER"
+  chmod 0700 "$MANAGER"
+  TRANSACTION=""
+  success "boxsteward 已更新至版本 ${tag}（未改动现有配置，未重启 sing-box 服务）。"
 }
 
 service_cmd() {
@@ -2053,16 +2118,54 @@ check_connections() {
   ui success '  ╰─ 检查完成，未发现异常。' >&2
 }
 
+diagnose_connections() {
+  need_root
+  [[ -f "$CONFIG" && -x "$BIN" ]] || die '请指定有效配置文件及已安装的 sing-box 内核。'
+  printf '\n'
+  ui title '  ╭─ 功能性连接诊断 ────────────────────────────'
+  local result=0 seen_ready=0 level text
+  if "$BIN" check -c "$CONFIG"; then
+    ui success '  ├─ 配置校验通过。'
+  else
+    ui error '  ├─ 配置校验失败，请检查上方具体错误。' >&2
+    result=1
+  fi
+  while IFS= read -r -d '' level; do
+    if [[ "$level" == READY ]]; then
+      seen_ready=1
+      break
+    fi
+    IFS= read -r -d '' text || { seen_ready=0; break; }
+    case "$level" in
+      error) result=1; ui error "$text" >&2 ;;
+      title|section|item|info|muted|success|warning) ui "$level" "$text" ;;
+      *) ui error '功能性连接诊断返回了无效状态。' >&2; result=1; seen_ready=0; break ;;
+    esac
+  done < <(python_module network diagnose "$CONFIG")
+  if (( ! seen_ready )); then
+    ui error '功能性连接诊断未完整执行，请检查 Python 和配置文件。' >&2
+    result=1
+  fi
+  if (( result == 0 )); then
+    ui success '  ╰─ 诊断完成，未发现硬故障。'
+  else
+    ui error '  ╰─ 诊断完成，发现硬故障，请检查上方具体提示。' >&2
+  fi
+  return "$result"
+}
+
 menu_action() {
   local refresh=0
   # A separate process preserves errexit and transaction traps inside every operation.
   if bash "$SCRIPT_PATH" "$@"; then
     ui success '操作完成。'
-    [[ "${1:-}" != apply ]] || refresh=1
+    [[ "${1:-}" != apply && "${1:-}" != self-update ]] || refresh=1
   else
     local rc=$?
     if [[ "${1:-}" == status ]]; then
       ui warning "状态检查完成，发现异常（退出码 $rc），请查看上方具体提示。" >&2
+    elif [[ "${1:-}" == diagnose ]]; then
+      ui warning "功能性连接诊断完成，发现硬故障（退出码 $rc），请查看上方具体提示。" >&2
     else
       ui error "操作未完成（退出码 $rc），请查看上方错误；有备份时请保留。" >&2
     fi
@@ -2188,6 +2291,7 @@ protocol_creation_entries() {
   done
   printf '%s\0%s\0' \
     '重新生成指定协议配置' regenerate \
+    '迁移到四个固定出口（保留 main）' migrate-identities \
     '重新生成全部节点凭据（旧节点失效）' rotate-credentials \
     '更新已有协议为当前脚本默认参数' set-protocol-defaults
 }
@@ -2222,7 +2326,8 @@ export_menu() {
     '查看已应用的连接参数和分享链接' show \
     '导出已应用节点到资料目录' export \
     '查看已应用的 Clash/Mihomo proxies YAML' show-yaml \
-    '可选导出已应用的 proxies.yaml 文件' export-yaml
+    '可选导出已应用的 proxies.yaml 文件' export-yaml \
+    '查看 BoxForge 结构化节点资料' show-boxforge
 }
 
 service_menu() {
@@ -2609,8 +2714,10 @@ main_menu() {
     '查看状态' status \
     '查看日志' logs \
     '检查连接' check \
+    '功能性连接诊断（NAT / 出口 IP / DNS / Reality）' diagnose \
     '维护与工具' @group \
     '安装 / 更新快捷命令 boxsteward' setup-manager \
+    '从 GitHub Releases 更新 boxsteward 脚本' self-update \
     '更新 sing-box 内核' update \
     '手动备份已应用配置' backup \
     '恢复配置备份' restore \
@@ -2645,13 +2752,19 @@ case "${1:-menu}" in
   hopping-runtime) hopping_runtime "${2:-validate}" ;;
   set-sni) stage_changes set_node sni ;;
   set-credentials) stage_changes set_node credentials ;;
+  migrate-identities) stage_changes change_identity migrate ;;
+  rotate-identity)
+    (( $# == 2 || $# == 3 )) || die '用法：rotate-identity 身份 [协议]'
+    stage_changes change_identity rotate-identity "$2" "${3-all}" ;;
   rotate-credentials) stage_changes set_node rotate ;;
   regenerate) stage_changes set_node regenerate "${2:-}" ;;
   set-tfo) stage_changes set_node tfo ;;
   export) export_nodes ;;
-  show-json) need_root; node_config json ;;
-  show-yaml) need_root; node_config yaml ;;
-  export-yaml) need_root; node_config export-yaml; success "已导出 $APP/client/proxies.yaml" ;;
+  show-links) need_root; node_config links "${@:2}" ;;
+  show-boxforge) need_root; node_config boxforge "${@:2}" ;;
+  show-json) need_root; node_config json "${@:2}" ;;
+  show-yaml) need_root; node_config yaml "${@:2}" ;;
+  export-yaml) need_root; node_config export-yaml "${@:2}"; success "已导出 $APP/client/proxies.yaml" ;;
   add-anytls) stage_changes set_node add-anytls ;;
   add-tuic) stage_changes set_node add-tuic ;;
   edit-protocol) stage_changes edit_protocol "${2:-}" "${3:-}" ;;
@@ -2665,15 +2778,17 @@ case "${1:-menu}" in
   apply) apply_changes ;;
   discard-pending) discard_pending ;;
   setup-manager) setup_manager ;;
+  self-update) self_update "${2:-}" ;;
   start|stop|restart) service_cmd "$1" ;;
   logs) need_root; journalctl -u "$UNIT" -n 80 --no-pager ;;
   check) check_connections ;;
+  diagnose) if diagnose_connections; then exit 0; else exit "$?"; fi ;;
   set-ai-proxy|set-ai-socks|set-socks) stage_changes set_socks_profile ai ;;
   set-google-proxy|set-google-socks) stage_changes set_socks_profile google ;;
   set-other-proxy|set-other-socks) stage_changes set_socks_profile other ;;
   configure-proxies|configure-socks) stage_changes set_socks_profile ai google other ;;
   status) if status_cmd; then exit 0; else exit "$?"; fi ;;
-  show) show_node_details ;;
+  show) show_node_details "${@:2}" ;;
   -h|--help|help) usage ;;
   *) usage; die 'Unknown action.' ;;
 esac

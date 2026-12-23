@@ -23,6 +23,7 @@ def run():
     import tempfile
     import uuid
 
+    from boxsteward import identities
     from boxsteward.context import context
 
     p = pathlib.Path(context.require("CONFIG"))
@@ -107,6 +108,42 @@ def run():
 
     def write_json(path, obj):
         atomic(path, json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
+
+    fixed = identities.managed(c)
+
+    def primary(item):
+        users = item.get("users") or [{}]
+        if fixed:
+            return next((u for u in users if u.get("name") == "other"), {})
+        return users[0]
+
+    if action == "migrate":
+        identities.migrate(c)
+        if not fixed:
+            write_json(p, c)
+        return
+    if action == "check-identities":
+        if fixed:
+            identities.validate(c)
+        return
+    if action == "rotate-identity":
+        if not fixed:
+            sys.exit("请先迁移到固定身份。")
+        identities.validate(c)
+        name, protocol = sys.argv[2:4]
+        changed = False
+        for item in c["inbounds"]:
+            if protocol not in ("all", item["type"]):
+                continue
+            for account in item["users"]:
+                if account["name"] == name:
+                    identities.renew(item["type"], account)
+                    changed = True
+        if not changed:
+            sys.exit("找不到指定的身份或协议。")
+        identities.validate(c)
+        write_json(p, c)
+        return
 
     if action == "log-level":
         levels = ("trace", "debug", "info", "warn", "error", "fatal", "panic")
@@ -274,6 +311,8 @@ def run():
                 if i != index and listener_conflict(item, candidate):
                     sys.exit("同类传输协议监听地址与端口冲突。")
         c["inbounds"][index] = candidate
+        if fixed:
+            identities.validate(c)
         if old.get("tag") and tag and old["tag"] != tag:
 
             def rename_rules(rules):
@@ -408,8 +447,11 @@ def run():
                 if "ai" in sets
                 else " / ".join(sets) or "条件规则"
             )
+            if fixed and rule.get("auth_user"):
+                label = rule["auth_user"][0]
             groups.append((label, rule["outbound"]))
-        groups.append(("其他", route.get("final", "未指定")))
+        if not fixed or route.get("final"):
+            groups.append(("main 其他" if fixed else "其他", route.get("final", "未指定")))
         if [label for label, _ in groups] == ["Google", "AI", "其他"] and all(
             proxy_name(outbounds.get(tag, {})) in ("SOCKS5", "HTTPS") for _, tag in groups
         ):
@@ -536,18 +578,22 @@ def run():
             "anytls": ("anytls", "AnyTLS"),
             "tuic": ("tuic", "TUIC"),
         }
-        for kind, (filename, label) in labels.items():
-            items = [i for i in c.get("inbounds", []) if i.get("type") == kind]
-            if not items:
-                continue
-            if len(items) > 1:
-                unavailable(kind + " 存在多个入站，自动资料请分别手动配置客户端。")
-            item = items[0]
+        manifest = {"version": 1, "nodes": []}
+        if fixed:
+            identities.validate(c)
+        filters = sys.argv[2:] if action != "export" else []
+        identity, protocol = (filters + ["all", "all"])[:2]
+        if (
+            len(filters) > 2
+            or protocol not in (*labels, "all")
+            or identity not in (*identities.EXITS, "all", "main")
+        ):
+            sys.exit(
+                "筛选格式：[google|ai|other|native|main|all] [vless|hysteria2|anytls|tuic|all]"
+            )
+
+        def render(kind, filename, label, item, user, name):
             tls = item.get("tls") or {}
-            users = item.get("users") or []
-            if not users:
-                unavailable("该入站没有可自动导出的用户，请手动配置客户端。")
-            user = users[0]
             server = context.get("SERVER_IP") or item.get("listen", "")
             if server in ("", "::", "0.0.0.0"):  # noqa: S104 - wildcard check
                 unavailable("配置仅提供通配监听地址；请用 SERVER_IP=公网地址 导出客户端资料。")
@@ -778,12 +824,36 @@ def run():
                     )
                     extra = f"UUID: {client['uuid']}\nTUIC URI: {uri}\n"
                 detail = f"[{label}]\n地址：{server}   {'TCP 端口' if kind == 'anytls' else 'UDP 监听端口' if kind == 'hysteria2' else 'UDP 端口'}：{item['listen_port']}\nPassword: {client['password']}\nTLS SNI: {client_tls['server_name']}\n{extra}证书 SHA-256: {fingerprint}\nJSON 内嵌证书；YAML 使用证书指纹。分享链接需另行信任附带证书。\n"
+            if fixed:
+                old_uri = uri
+                uri = uri.rsplit("#", 1)[0] + "#" + quote(label)
+                detail = detail.replace(old_uri, uri).replace("[VLESS Reality]", f"[{label}]")
+                manifest["nodes"].append({"identity": name, "protocol": kind, "outbound": client})
             records.append((filename, client, uri, cert, detail))
             proxies.append(proxy)
-            if len(users) > 1:
+
+        for kind, (filename, label) in labels.items():
+            if protocol not in ("all", kind):
+                continue
+            items = [i for i in c.get("inbounds", []) if i.get("type") == kind]
+            if not items:
+                continue
+            if len(items) > 1:
+                unavailable(kind + " 存在多个入站，自动资料请分别手动配置客户端。")
+            item = items[0]
+            users = item.get("users") or []
+            if not users:
+                unavailable("该入站没有可自动导出的用户，请手动配置客户端。")
+            if not fixed and len(users) > 1:
                 notes.append(
                     "多用户入站：自动资料仅包含各协议第一个用户，其余用户请分别配置客户端。"
                 )
+            for account in users if fixed else users[:1]:
+                name = account.get("name")
+                if identity != "all" and identity != name:
+                    continue
+                suffix = "-" + name if fixed and name != "main" else ""
+                render(kind, filename + suffix, label + suffix, item, account, name)
         if not records:
             unavailable("当前入站没有支持自动生成的客户端资料；服务端配置仍可管理和应用。")
 
@@ -820,14 +890,27 @@ def run():
         summary = (
             "=== 节点连接资料（包含密码，请妥善保管） ===\n\n"
             + "\n".join(r[4] for r in records)
-            + "\nEverything else: "
-            + final
+            + (
+                "\n固定身份：google / ai / other → 对应上游，native → VPS，未授权拒绝"
+                if fixed
+                else ""
+            )
+            + ("\nEverything else: " + final if not fixed else "")
+            + ("\nmain 保留旧规则，默认出口 " + final if fixed and "final" in c["route"] else "")
             + rejection
             + "\n上游代理密码不在此显示。\n"
             + "\n".join(notes)
             + "\n[Clash / Mihomo · proxies 配置]\n以下是当前配置；proxies.yaml 文件仅通过 export-yaml 手动导出或更新。\n"
             + yaml
         )
+        if action == "links":
+            print("\n".join(r[2] for r in records))
+            return
+        if action == "boxforge":
+            if not fixed:
+                sys.exit("请先迁移到固定身份。")
+            print(json.dumps(manifest, indent=2))
+            return
         if action == "yaml":
             print(yaml, end="")
             return
@@ -875,6 +958,8 @@ def run():
                     / ("hy2.crt" if client["type"] == "hysteria2" else filename + ".crt"),
                     cert,
                 )
+        if fixed:
+            write_json(client_dir / "boxforge.json", manifest)
         atomic(client_dir / "node-info.txt", summary)
         atomic(client_dir / "nodes.txt", "\n".join(r[2] for r in records) + "\n")
         atomic(
@@ -882,7 +967,7 @@ def run():
             "资料由 config.json 及其引用证书按需生成；不参与读取或修改服务端配置。\nproxies.yaml 仅通过 export-yaml 可选导出；JSON 为客户端 outbound 对象。\n自签证书需要客户端信任，YAML 使用证书 SHA-256 固定校验。\n",
         )
 
-    if action in ("export", "show", "json", "yaml", "export-yaml"):
+    if action in ("export", "show", "json", "yaml", "export-yaml", "boxforge", "links"):
         export_clients()
         sys.exit()
 
@@ -905,7 +990,7 @@ def run():
         v, h, a, u = (first(kind) for kind in ("vless", "hysteria2", "anytls", "tuic"))
 
         def user(item, key):
-            return (item.get("users") or [{}])[0].get(key, "")
+            return primary(item).get(key, "")
 
         def tls(item):
             return item.get("tls") or {}
@@ -960,6 +1045,7 @@ def run():
             sys.exit("配置中的协议端口无效。")
     if action in ("update", "validate"):
         mode = sys.argv[2]
+        compat = identities.validate(c) if fixed else False
         e = context
         if mode in ("ports", "sni", "credentials", "rotate") and (not v or not h):
             sys.exit("此批量快捷操作需要 VLESS 和 HY2；请通过协议子菜单逐项修改已有入站。")
@@ -1047,15 +1133,15 @@ def run():
                             sys.exit("AnyTLS 证书由外部路径管理，请先手动处理证书再修改 SNI。")
                 a["tls"]["server_name"] = e["ANYTLS_SNI"]
         elif mode in ("credentials", "rotate"):
-            v["users"][0]["uuid"] = str(uuid.UUID(e["UUID"]))
+            primary(v)["uuid"] = str(uuid.UUID(e["UUID"]))
             if not e["HY2_PASS"] or not e["HY2_OBFS_PASS"]:
                 sys.exit("HY2 认证密码和混淆密码不能为空。")
-            h["users"][0]["password"] = e["HY2_PASS"]
+            primary(h)["password"] = e["HY2_PASS"]
             h["obfs"] = {"type": "salamander", "password": e["HY2_OBFS_PASS"]}
             if a:
-                a["users"][0]["password"] = e["ANYTLS_PASS"]
+                primary(a)["password"] = e["ANYTLS_PASS"]
             if u:
-                u["users"][0].update(uuid=str(uuid.UUID(e["TUIC_UUID"])), password=e["TUIC_PASS"])
+                primary(u).update(uuid=str(uuid.UUID(e["TUIC_UUID"])), password=e["TUIC_PASS"])
             if mode == "rotate":
                 v["tls"]["reality"].update(
                     private_key=e["REALITY_PRIVATE"], short_id=[e["SHORT_ID"]]
@@ -1067,7 +1153,7 @@ def run():
             "regenerate-tuic",
         ):
             if mode == "regenerate-vless":
-                v["users"][0]["uuid"] = str(uuid.UUID(e["UUID"]))
+                primary(v)["uuid"] = str(uuid.UUID(e["UUID"]))
                 v["tls"]["reality"].update(
                     private_key=e["REALITY_PRIVATE"], short_id=[e["SHORT_ID"]]
                 )
@@ -1080,7 +1166,7 @@ def run():
                         != (app / "tls" / ("tuic" + suffix)).absolute()
                     ):
                         sys.exit("TUIC 证书由外部路径管理。")
-                u["users"][0].update(uuid=str(uuid.UUID(e["TUIC_UUID"])), password=e["TUIC_PASS"])
+                primary(u).update(uuid=str(uuid.UUID(e["TUIC_UUID"])), password=e["TUIC_PASS"])
             else:
                 target, stem, password = (
                     (h, "hy2", e["HY2_PASS"])
@@ -1095,7 +1181,7 @@ def run():
                         != (app / "tls" / (stem + suffix)).absolute()
                     ):
                         sys.exit("证书由外部路径管理，拒绝重新生成；请先手动处理证书。")
-                target["users"][0]["password"] = password
+                primary(target)["password"] = password
                 if stem == "hy2":
                     h["obfs"] = {"type": "salamander", "password": e["HY2_OBFS_PASS"]}
         elif mode == "bbr":
@@ -1114,17 +1200,27 @@ def run():
                     o["tcp_fast_open"] = e["SOCKS_TFO"] == "true"
         else:
             sys.exit("未知配置修改操作。")
+        if fixed:
+            if mode in ("add-anytls", "add-tuic"):
+                identities.populate(c["inbounds"][-1], compat)
+            if mode == "rotate" or mode.startswith("regenerate-"):
+                for item in c["inbounds"]:
+                    if mode == "rotate" or mode == "regenerate-" + item["type"]:
+                        for account in item["users"]:
+                            if account["name"] != "other":
+                                identities.renew(item["type"], account)
+            identities.validate(c)
         if u:
             if not 1 <= u["listen_port"] <= 65535 or listener_conflict(u, h):
                 sys.exit("TUIC UDP 端口无效或与 HY2 冲突。")
             if u.get("users"):
-                if not u["users"][0]["password"]:
+                if not primary(u)["password"]:
                     sys.exit("TUIC 密码不能为空。")
-                u["users"][0]["uuid"] = str(uuid.UUID(u["users"][0]["uuid"]))
+                primary(u)["uuid"] = str(uuid.UUID(primary(u)["uuid"]))
         if a:
             if not 1 <= a["listen_port"] <= 65535 or listener_conflict(a, v):
                 sys.exit("AnyTLS 端口必须在 1-65535 内且与 VLESS TCP 端口不同。")
-            if not a["users"][0]["password"]:
+            if not primary(a)["password"]:
                 sys.exit("AnyTLS 密码不能为空。")
             validate_server_name(a["tls"]["server_name"], "ANYTLS_SNI")
         if action == "validate":

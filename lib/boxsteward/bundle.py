@@ -31,6 +31,10 @@ exec(compile(sources["context"], "context.py", "exec"), context_module.__dict__)
 sys.modules["boxsteward.context"] = context_module
 package.context = context_module
 context_module.load()
+identities = types.ModuleType("boxsteward.identities")
+exec(compile(sources["identities"], "identities.py", "exec"), identities.__dict__)
+sys.modules["boxsteward.identities"] = identities
+package.identities = identities
 name, action = sys.argv[1:3]
 sys.argv = [name, *sys.argv[3:]]
 module = types.ModuleType("boxsteward." + name)

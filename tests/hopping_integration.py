@@ -87,7 +87,7 @@ hopping_runtime start
     assert r.returncode == 0, r.stderr
     c = json.loads(t.config.read_text())
     h = c['inbounds'][1]
-    outbound = json.loads((t.app / 'client/hysteria2.outbound.json').read_text())
+    outbound = json.loads((t.app / 'client/hysteria2-native.outbound.json').read_text())
     outbound['server'] = '10.200.1.1'
     assert outbound['server_ports'] == ['25000:25255'] and 'server_port' not in outbound
     with socket.socket() as s:

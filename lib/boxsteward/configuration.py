@@ -1,5 +1,7 @@
 """Configuration creation, staged edits and listener discovery."""
 
+from boxsteward import identities
+
 
 def configure_proxy(outbound, prefix, environment):
     """Change proxy protocol while retaining its tag and shared dial options."""
@@ -66,17 +68,6 @@ def generate():
         }
         return configure_proxy(outbound, prefix, e)
 
-    def ruleset(tag, url):
-        return {
-            "type": "remote",
-            "tag": tag,
-            "format": "binary",
-            "url": url,
-            "initial_path": str(p / "rules" / f"{tag}.srs"),
-            "http_client": {"engine": "go", "detour": "direct"},
-            "update_interval": "1d",
-        }
-
     config = {
         "log": {"level": log_level, "timestamp": True},
         "dns": {
@@ -133,21 +124,7 @@ def generate():
             proxy("other-socks", "OTHER_SOCKS"),
         ],
         "route": {
-            "rules": [
-                {"action": "sniff", "sniffer": ["http", "tls", "quic"], "timeout": "500ms"},
-                {"ip_is_private": True, "action": "reject"},
-                # Google first: Gemini/Google AI routes to the Google proxy when both rules match.
-                {"rule_set": ["google", "youtube"], "action": "route", "outbound": "google-socks"},
-                {"rule_set": ["ai"], "action": "route", "outbound": "ai-socks"},
-                {"action": "resolve", "server": "local", "strategy": "ipv4_only", "timeout": "3s"},
-                {"ip_is_private": True, "action": "reject"},
-            ],
-            "rule_set": [
-                ruleset("ai", e["AI_URL"]),
-                ruleset("google", e["GOOGLE_URL"]),
-                ruleset("youtube", e["YOUTUBE_URL"]),
-            ],
-            "final": "other-socks",
+            "rules": identities.prefix(False),
             "default_domain_resolver": "local",
             "auto_detect_interface": True,
         },
@@ -194,7 +171,10 @@ def generate():
             }
         )
     for item in config["inbounds"]:
+        identities.populate(item)
         item["tls"]["handshake_timeout"] = e["DEFAULT_TLS_HANDSHAKE_TIMEOUT"]
+
+    identities.validate(config)
 
     def write(path, contents):
         path.write_text(contents)
@@ -280,7 +260,7 @@ def set_socks():
         configure_proxy(matches[0], prefix, context)
         if context.require("REQUEST_SOCKS_TFO"):
             matches[0]["tcp_fast_open"] = context.require("REQUEST_SOCKS_TFO") == "true"
-    if "other" in sys.argv[1:]:
+    if "other" in sys.argv[1:] and not identities.managed(c):
         c["route"]["final"] = "other-socks"
     with tempfile.NamedTemporaryFile(mode="w", dir=p.parent, prefix=".config-", delete=False) as f:
         staging = pathlib.Path(f.name)

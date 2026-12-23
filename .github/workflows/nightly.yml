@@ -44,6 +44,8 @@ jobs:
           binary="$workdir/sing-box-${SING_BOX_VERSION}-linux-amd64/sing-box"
           "$binary" version
           printf 'SING_BOX=%s\n' "$binary" >> "$GITHUB_ENV"
+      - name: Verify all four exits over four protocols on loopback
+        run: python3 -B tests/identity_integration.py "$SING_BOX"
       - name: Real HY2 stream, hopping and firewall cleanup
         # Stage as the checkout owner, then use a privileged network namespace
         # without depending on unprivileged UID mappings on the hosted runner.

@@ -377,10 +377,10 @@ class ModuleTests(unittest.TestCase):
             self.assertTrue(outbound["tcp_fast_open"])
         self.assertEqual(outbounds[0]["tls"]["server_name"], "custom.example")
         self.assertEqual(outbounds[2]["tls"]["server_name"], "other.example")
-        self.assertEqual(generated["route"]["final"], "other-socks")
+        self.assertNotIn("final", generated["route"])
         self.assertEqual(
             [r["outbound"] for r in generated["route"]["rules"] if r.get("action") == "route"],
-            ["google-socks", "ai-socks"],
+            ["google-socks", "ai-socks", "other-socks", "direct"],
         )
 
     def test_mixed_proxy_summary_and_metadata_follow_config_without_credentials(self):

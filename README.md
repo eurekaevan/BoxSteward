@@ -1,6 +1,6 @@
 # boxsteward
 
-一个面向 Linux 服务器的 sing-box 部署与管理脚本。脚本提供中文交互菜单，可从官方软件源安装稳定版 sing-box，生成 **VLESS Reality + Hysteria2 + AnyTLS + TUIC** 四组入站，并将流量按 **Google / YouTube、AI、其他** 分流到三组上游代理（每组可独立选择 SOCKS5 或 HTTPS）。
+一个面向 Linux 服务器的 sing-box 部署与管理脚本。脚本提供中文交互菜单，可从官方软件源安装稳定版 sing-box，生成 **VLESS Reality + Hysteria2 + AnyTLS + TUIC** 四组入站，每个入站提供 **google、ai、other、native** 四个认证身份。客户端按业务选择节点，服务端按认证身份确定出口。
 
 同时提供配置编辑、待应用配置、事务回滚、防火墙归属管理、端口跳跃、备份恢复、内核更新和卸载等日常运维功能。
 
@@ -17,10 +17,10 @@
   - Hysteria2（UDP，Salamander 混淆，自签证书）
   - AnyTLS（TCP，自签证书）
   - TUIC（UDP / QUIC，自签证书）
-- **三组独立代理出口（SOCKS5 / HTTPS）**：
-  - Google / YouTube → `google-socks`
-  - 其余 AI 流量 → `ai-socks`
-  - 其他公网流量 → `other-socks`
+- **四个固定出口**，默认四协议共 16 个逻辑节点，不增加监听端口。
+  - `google`、`ai`、`other` 分别使用三组独立上游，每组可选 SOCKS5 或 HTTPS。
+  - `native` 使用 VPS 原生出口。获发该身份的客户端能使用服务器公网 IP，请单独管理凭据。
+  - 支持保留旧 `main` 用户和现有自动分流的兼容迁移。
 - **配置编辑**：支持逐字段编辑、完整 JSON 编辑、逐项开关和字段移除。
 - **待应用配置**：修改先进入 `deployment/pending`，确认后执行 `apply` 才生效。
 - **事务与回滚**：失败时恢复配置、证书、客户端资料和原服务状态。
@@ -44,7 +44,7 @@
 - sing-box **1.14 或更高版本**
 - 需要联网访问：
   - sing-box 官方软件源与 GPG 密钥
-  - GitHub 规则集下载地址
+  - 仅兼容旧版自动分流时需要访问原规则集下载地址
   - Reality 握手目标（默认 `la.mirrors.clouvider.net:443`，不可用时自动尝试备选域名）
   - 公网 IP 探测源（`api.ipify.org`、`icanhazip.com`、`ifconfig.me`、`checkip.amazonaws.com`，未指定 `SERVER_IP` 时使用）
 - 安装时会自动安装依赖：`curl`、`ca-certificates`、`openssl`、`python3`、`iproute2` / `iproute`、`diffutils`（提供更新校验使用的 `cmp`）
@@ -58,7 +58,7 @@
 
 ### 1. 获取脚本
 
-从 [GitHub Releases](https://github.com/eurekaevan/sb-deploy/releases) 的同一版本下载 `boxsteward.sh` 和 `SHA256SUMS`。将两者放在同一目录，并在运行前核对校验值。
+从 [GitHub Releases](https://github.com/eurekaevan/BoxSteward/releases) 的同一版本下载 `boxsteward.sh` 和 `SHA256SUMS`。将两者放在同一目录，并在运行前核对校验值。
 
 ```bash
 sha256sum --check SHA256SUMS
@@ -67,14 +67,14 @@ sha256sum --check SHA256SUMS
 需要编辑或自行构建时，可以克隆源码。源码入口和 `lib/` 需保持在同一目录。
 
 ```bash
-git clone https://github.com/eurekaevan/sb-deploy.git boxsteward
+git clone https://github.com/eurekaevan/BoxSteward.git boxsteward
 cd boxsteward
 python3 -B scripts/build_release.py
 ```
 
 生成的 `dist/boxsteward.sh` 内嵌所需模块，可单独复制到服务器运行。打包保留源码顶部的默认参数，因此修改默认值后需重新打包。
 
-维护者可在 GitHub **Actions → Build boxsteward release → Run workflow** 手动构建。默认只生成可下载的 Artifact。要公开发布，请在默认分支运行并勾选 `publish`。工作流按台北日期生成 `YYYY-MM-DD` 标签，上传独立脚本和校验文件，已有同日标签时停止。工作流需先进入默认分支，手动入口才会出现。
+维护者可在 GitHub **Actions → Build boxsteward release → Run workflow** 手动构建。默认只生成可下载的 Artifact。要公开发布，请在默认分支运行并勾选 `publish`。工作流按台北日期生成 `YYYY-MM-DD` 标签，上传独立脚本和校验文件；同一天多次发布时自动追加 `-2`、`-3` 后缀，避免覆盖已有版本。工作流需先进入默认分支，手动入口才会出现。
 
 ### 2. 进入管理菜单
 
@@ -121,7 +121,7 @@ sudo boxsteward
 
 `boxsteward` 实际执行的是 `/var/lib/sing-box/deployment/manager.sh`。安装或更新快捷命令时会自动打包，因此已安装入口不依赖原仓库目录，现有事务回滚也覆盖打包失败。
 
-旧部署可运行 `sudo bash boxsteward.sh setup-manager` 安装新命令。旧 `sb-manager` 入口仍可调用同一份管理脚本，现有配置、防火墙归属记录与备份目录也继续使用。
+旧部署可运行 `sudo bash boxsteward.sh setup-manager` 安装新命令。旧 `sb-manager` 入口仍可调用同一份管理脚本，现有配置、防火墙归属记录与备份目录也继续使用。已安装的部署后续可直接通过 `sudo boxsteward self-update` 从 GitHub Releases 校验并更新管理脚本本身。
 
 ---
 
@@ -132,7 +132,7 @@ sudo boxsteward
 | `/etc/sing-box/config.json` | 当前生效的服务端配置 |
 | `/var/lib/sing-box/deployment/` | 部署数据目录（权限 0700） |
 | `/var/lib/sing-box/deployment/tls/` | 托管证书与私钥 |
-| `/var/lib/sing-box/deployment/rules/` | AI / Google / YouTube 规则集 |
+| `/var/lib/sing-box/deployment/rules/` | 旧版兼容模式的业务规则集 |
 | `/var/lib/sing-box/deployment/client/` | 按需生成的客户端资料 |
 | `/var/lib/sing-box/deployment/pending/` | 待应用修改（未生效） |
 | `/var/lib/sing-box/deployment/hopping.json` | Hysteria2 端口跳跃状态 |
@@ -222,14 +222,31 @@ sudo VISUAL=vim bash boxsteward.sh edit-protocol vless
 sudo bash boxsteward.sh status
 sudo bash boxsteward.sh logs
 sudo bash boxsteward.sh check
+sudo bash boxsteward.sh diagnose
 sudo bash boxsteward.sh start
 sudo bash boxsteward.sh stop
 sudo bash boxsteward.sh restart
 ```
 
 - `status`：服务状态、监听检查、配置校验、跳跃服务检查
-- `check`：配置、SOCKS5 / HTTPS 上游和可检查的 TLS 项目
+- `check`：快速校验配置、SOCKS5 / HTTPS 上游和可检查的 TLS 项目
+- `diagnose`：功能性连接诊断，覆盖本地 DNS 解析、Reality 握手目标（TLS 1.3 + `h2` ALPN）、各出口连通性与延迟、真实出口 IPv4/IPv6 与跨出口串线检查，以及 VPS `direct` 与 SOCKS5 上游 `UDP ASSOCIATE` 的 RFC 5780 / RFC 3489 NAT 类型（Full Cone / Restricted / Symmetric / UDP Blocked）；HTTPS 上游明确标注不支持 UDP。NAT 降级、上游不支持 UDP 或无 IPv6 仅高亮提醒，不判失败；配置、DNS IPv4、Reality 或出口认证/TLS/CONNECT 硬故障返回非零退出码。可用 `STUN_SERVER=host:port`（逗号分隔）覆盖默认 STUN 服务器
 - `logs`：最近 80 行服务日志
+
+### 从旧版迁移到固定出口
+
+新安装直接使用四个身份，不下载业务规则集。仅更新管理脚本不会改动旧部署。以下示例适用于 Debian 12、Ubuntu 24.04 或 Fedora 43 的 Linux 服务端，使用新版源码入口。已有暂存修改时先检查，`apply` 会一起应用所有暂存内容并重启服务。
+
+```bash
+sudo bash boxsteward.sh backup
+sudo bash boxsteward.sh migrate-identities
+sudo bash boxsteward.sh summary
+sudo bash boxsteward.sh apply
+```
+
+迁移要求每种受管协议至多一个入站，每个入站只有一个 `main` 用户，路由为旧版标准三出口规则。自定义用户、冲突或非标准路由会导致迁移中止。只为已存在的协议添加身份，不自动增加端口。重复迁移不会重新生成凭据。应用前可用 `discard-pending` 放弃**全部**暂存修改。
+
+迁移后旧 `main` 用户保留凭据、原规则集和原有路由顺序。四协议齐全时共 20 个节点，其中 4 个兼容节点仍使用原标签。当前阶段不会自动移除 `main`。新增身份共享同一入站的证书、Reality 参数或 HY2 混淆密码，认证凭据各自独立。
 
 ### 节点资料
 
@@ -243,6 +260,12 @@ sudo bash boxsteward.sh show-json
 # 查看 Clash/Mihomo proxies YAML
 sudo bash boxsteward.sh show-yaml
 
+# 按身份、协议筛选。省略或使用 all 表示全部
+sudo bash boxsteward.sh show-links native
+sudo bash boxsteward.sh show-json all vless
+sudo bash boxsteward.sh show-yaml google hysteria2
+sudo bash boxsteward.sh show-boxforge native tuic
+
 # 导出客户端资料到 deployment/client
 sudo bash boxsteward.sh export
 
@@ -252,7 +275,8 @@ sudo bash boxsteward.sh export-yaml
 
 `export` 会生成：
 
-- `<协议>.outbound.json`
+- `<协议>-<身份>.outbound.json`，例如 `vless-reality-native.outbound.json`。兼容节点保留 `<协议>.outbound.json`
+- `boxforge.json`（固定身份模式）。根对象含 `version: 1` 和 `nodes` 数组，每项含 `identity`、`protocol`、`outbound`。最后一项是完整 sing-box 客户端出站对象。兼容身份标记为 `main`。此文件含客户端密钥或密码，权限为 0600，请勿公开。BoxForge 端的导入和分流需单独适配
 - `nodes.txt`（分享链接）
 - `node-info.txt`（完整说明）
 - 证书文件与证书 SHA-256 指纹
@@ -271,7 +295,10 @@ sudo NEW_REALITY_DOMAIN=www.example.com \
   NEW_ANYTLS_SNI=www.example.com \
   bash boxsteward.sh set-sni
 
-# 修改凭据
+# 仅轮换一个身份。省略协议将轮换该身份的所有协议，apply 后对应旧凭据失效
+sudo bash boxsteward.sh rotate-identity native tuic
+
+# 固定身份模式下快捷编辑 other。修改共享混淆密码将影响所有 HY2 身份
 sudo NEW_UUID=... NEW_HY2_PASS=... bash boxsteward.sh set-credentials
 
 # 重新生成某个协议（保留端口和 SNI）
@@ -328,13 +355,19 @@ sudo bash boxsteward.sh apply
 
 HTTPS 使用 sing-box 的 [`http` 出站与 TLS](https://sing-box.sagernet.org/configuration/outbound/http/)，默认启用证书和主机名校验。SNI 默认取代理地址，可通过 `*_PROXY_SNI` 独立设置；原有 HTTPS TLS 设置保留。提供的是 TCP CONNECT 代理能力，不提供 SOCKS5 UDP 转发。连接检查覆盖 TLS、SNI、认证与 CONNECT；非默认 HTTP/2/3、自定义 CONNECT 路径/请求头或尚不能准确模拟的高级 TLS 配置会明确提示需要手动核实，避免误报通过。
 
-默认路由顺序：
+### 认证身份与路由
 
-1. Google / YouTube → `google-socks`
-2. AI → `ai-socks`
-3. 其他流量 → `other-socks`
+| 身份 | 出站标签 | 行为 |
+|---|---|---|
+| `google` | `google-socks` | 使用 Google 组上游 |
+| `ai` | `ai-socks` | 使用 AI 组上游 |
+| `other` | `other-socks` | 使用 Other 组上游 |
+| `native` | `direct` | 从 VPS 直接访问目标 |
+| `main`（仅兼容迁移） | 原三组出口 | Google / YouTube 优先于 AI，其余走 Other |
 
-这些旧标签继续保留，切换协议不会改变分流引用；状态页按实际出站类型显示 SOCKS5 或 HTTPS。Google 规则优先于 AI，避免 Gemini 等同时命中两组规则时走错出口。所有出口修改仍仅暂存，需手动 `apply`，失败按原事务机制回滚。
+固定身份不按 TCP、UDP、域名或端口再分类。先拒绝私网地址，对域名使用服务器本地 IPv4 解析再检查私网地址，随后按认证身份选择出口。未匹配身份拒绝访问。HTTPS 上游无法转发 UDP，失败不会自动改走 VPS。客户端负责游戏进程选择和 STUN 白名单，服务端不会自动拦截 `native` 的公网 STUN 流量。
+
+修改代理协议或地址不改变节点身份。出口修改需要 `apply` 才生效，失败按原事务机制回滚。
 
 ### 添加可选协议
 
@@ -414,9 +447,16 @@ sudo bash boxsteward.sh restore /root/sb-20260101.tar.gz
 
 > 备份包含节点密码和私钥，请存放在 root 专属目录并妥善保管。备份路径不能覆盖部署目录、配置目录、`boxsteward` 入口或跳跃服务文件。
 
-### 更新内核
+### 更新管理脚本与内核
 
 ```bash
+# 从 GitHub Releases 更新已安装的 boxsteward 管理脚本（自动核对 SHA-256 与语法，不改配置、不重启服务）
+sudo boxsteward self-update
+
+# 也可指定版本标签，或通过 UPDATE_REPO 覆盖仓库
+sudo boxsteward self-update 2026-12-23-2
+
+# 更新 sing-box 内核
 sudo bash boxsteward.sh update
 ```
 
@@ -482,6 +522,8 @@ sudo UNINSTALL_CONFIRM=YES bash boxsteward.sh uninstall
 | `HY2_HOP_PORTS` | 空（关闭） | 跳跃端口，例如 `20000:20100,30000` |
 | `HY2_HOP_INTERVAL` | `30s` | 跳跃间隔 |
 | `HY2_HOP_EXCLUDE` | `auto` | 自动排除已占用 UDP 端口，或 `none` |
+| `STUN_SERVER` | 内置多组 RFC 5780 STUN 服务器 | `diagnose` 使用的 STUN 服务器（`host[:port]`，逗号分隔） |
+| `UPDATE_REPO` | `eurekaevan/BoxSteward` | `self-update` 使用的 GitHub 仓库（`owner/repo`） |
 
 ### 修改命令专用
 
@@ -651,6 +693,12 @@ CI 对 PR 和推送到 main/master 都运行静态检查及 Debian 12 / Ubuntu 2
 
 每日及手动 nightly 使用固定版本、固定 SHA-256 的官方 sing-box 运行下方真实跳跃测试；缺少 namespace 权限时明确失败，不跳过。
 
+四身份集成测试使用本地 TLS 握手目标、三个模拟 SOCKS5 上游和一个原生出口探针。默认逐一发送 TCP 请求验证 16 个实际隧道。仅在测试副本中对回环探针放宽私网检查。加 `--check-only` 只检查新服务端、16 个客户端出站和兼容迁移配置，不测试连通性或 NAT 类型。
+
+```bash
+python3 -B tests/identity_integration.py /usr/bin/sing-box
+```
+
 运行真实 Hysteria2 端口跳跃集成测试（需要真实 sing-box 内核和 Linux namespace 支持）：
 
 ```bash
@@ -699,6 +747,7 @@ python3 tests/hopping_integration.py --sing-box /usr/bin/sing-box
 │   ├── run_tests.py           # fast / slow / all 分组入口
 │   ├── test_modules.py        # 模块直接单测与发布包契约（快组）
 │   ├── test_https_proxy.py    # 本地真实 TLS 代理与认证探测（快组）
+│   ├── test_diagnose.py       # STUN NAT、SOCKS5 UDP、TLS-in-TLS 与诊断测试（快组）
 │   ├── test_deploy.py         # 隔离系统生命周期回归（慢组）
 │   └── hopping_integration.py # 真实 Hysteria2 跳跃测试（network namespace）
 ├── .github/workflows/
