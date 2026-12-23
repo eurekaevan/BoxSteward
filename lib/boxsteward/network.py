@@ -1136,7 +1136,7 @@ def _diagnose_reality(config: dict, emit):
             endpoint,
             "-tls1_3",
             "-alpn",
-            "h2",
+            "h2,http/1.1",
             "-verify_return_error",
         ]
         try:
@@ -1154,13 +1154,17 @@ def _diagnose_reality(config: dict, emit):
         elapsed_ms = round((time.monotonic() - started) * 1000, 1)
         combined = result.stdout + "\n" + result.stderr
         if result.returncode:
-            if "no application protocol" in combined.lower():
+            lowered = combined.lower()
+            if "no application protocol" in lowered or "alert number 120" in lowered:
                 emit("error", f"  │  {label}（{endpoint}）：目标不支持 ALPN h2（no application protocol）。")
             else:
                 emit("error", f"  │  {label}（{endpoint}）：TLS 1.3 或证书校验失败。")
             continue
-        if not re.search(r"ALPN(?:\s+protocol)?\s*:\s*h2\b", combined, re.IGNORECASE):
-            emit("error", f"  │  {label}（{endpoint}）：TLS 1.3 握手成功，但未协商 ALPN h2。")
+        alpn_match = re.search(r"ALPN(?:\s+protocol)?\s*:\s*([^\s]+)", combined, re.IGNORECASE)
+        negotiated = alpn_match.group(1) if alpn_match else ""
+        if negotiated.lower() != "h2":
+            detail = f"（实际协商：{negotiated}）" if negotiated else ""
+            emit("error", f"  │  {label}（{endpoint}）：TLS 1.3 握手成功，但未协商 ALPN h2{detail}。")
             continue
         emit("success", f"  │  {label}（{endpoint}）：TLS 1.3 + h2 + 证书校验通过（{elapsed_ms} ms）")
     if not count:

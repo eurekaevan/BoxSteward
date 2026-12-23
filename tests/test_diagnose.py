@@ -13,7 +13,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -806,78 +805,78 @@ class DiagnoseTests(unittest.TestCase):
         self.assertTrue(any(level == "error" and "STUN_SERVER" in text for level, text in bad_stun_records))
 
     def test_diagnose_reality_verifies_tls13_and_h2_alpn_against_real_openssl(self):
-        def start_s_server(alpn):
-            with socket.socket() as s:
-                s.bind(("127.0.0.1", 0))
-                port = s.getsockname()[1]
-            cmd = [
-                "openssl",
-                "s_server",
-                "-quiet",
-                "-accept",
-                f"127.0.0.1:{port}",
-                "-cert",
-                str(self.cert),
-                "-key",
-                str(self.key),
-                "-tls1_3",
-            ]
+        def start_tls_server(alpn, tls13=True):
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            if tls13:
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            else:
+                ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(self.cert, self.key)
             if alpn:
-                cmd += ["-alpn", alpn]
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                        break
-                except OSError:
-                    time.sleep(0.05)
-            return proc, port
+                ctx.set_alpn_protocols(alpn)
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            srv.settimeout(3.0)
+            port = srv.getsockname()[1]
 
-        for alpn, expect_error in (("h2", False), ("http/1.1", True), (None, True)):
-            proc, port = start_s_server(alpn)
-            try:
-                config = {
-                    "inbounds": [
-                        {
-                            "type": "vless",
-                            "tag": "vless-reality",
-                            "tls": {
-                                "enabled": True,
-                                "server_name": "127.0.0.1",
-                                "reality": {
+            def serve():
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.settimeout(3.0)
+                        with ctx.wrap_socket(conn, server_side=True) as tls:
+                            tls.recv(16)
+                except OSError:
+                    pass
+                finally:
+                    srv.close()
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            return thread, port
+
+        cases = (
+            (["h2"], True, "success", "TLS 1.3 + h2"),
+            (["http/1.1"], True, "error", "ALPN h2"),
+            (None, True, "error", "ALPN h2"),
+            (["h2"], False, "error", "TLS 1.3 或证书校验失败"),
+        )
+        for alpn, tls13, expected_level, expected_text in cases:
+            with self.subTest(alpn=alpn, tls13=tls13):
+                thread, port = start_tls_server(alpn, tls13=tls13)
+                try:
+                    config = {
+                        "inbounds": [
+                            {
+                                "type": "vless",
+                                "tag": "vless-reality",
+                                "tls": {
                                     "enabled": True,
-                                    "handshake": {"server": "127.0.0.1", "server_port": port},
+                                    "server_name": "127.0.0.1",
+                                    "reality": {
+                                        "enabled": True,
+                                        "handshake": {"server": "127.0.0.1", "server_port": port},
+                                    },
                                 },
-                            },
-                        }
-                    ],
-                    "outbounds": [],
-                }
-                with (
-                    self.subTest(alpn=alpn),
-                    patch.dict(os.environ, {"SSL_CERT_FILE": str(self.cert)}),
-                    patch.object(network, "_DNS_PROBE_DOMAINS", ("localhost",)),
-                ):
-                    records = self._run_diagnose(config)
-                reality_lines = [
-                    (level, text) for level, text in records if "vless-reality" in text
-                ]
-                self.assertEqual(len(reality_lines), 1, records)
-                if expect_error:
-                    self.assertEqual(reality_lines[0][0], "error")
-                    self.assertIn("ALPN h2", reality_lines[0][1])
-                else:
-                    self.assertEqual(reality_lines[0][0], "success")
-                    self.assertIn("TLS 1.3 + h2", reality_lines[0][1])
-            finally:
-                proc.terminate()
-                proc.wait(timeout=3)
+                            }
+                        ],
+                        "outbounds": [],
+                    }
+                    with (
+                        patch.dict(os.environ, {"SSL_CERT_FILE": str(self.cert)}),
+                        patch.object(network, "_DNS_PROBE_DOMAINS", ("localhost",)),
+                    ):
+                        records = self._run_diagnose(config)
+                    reality_lines = [
+                        (level, text) for level, text in records if "vless-reality" in text
+                    ]
+                    self.assertEqual(len(reality_lines), 1, records)
+                    self.assertEqual(reality_lines[0][0], expected_level, reality_lines)
+                    self.assertIn(expected_text, reality_lines[0][1])
+                finally:
+                    thread.join(timeout=3.0)
 
     def test_diagnose_dns_reports_private_warning_and_failure_error(self):
         real_getaddrinfo = socket.getaddrinfo

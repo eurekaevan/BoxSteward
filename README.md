@@ -689,7 +689,7 @@ python3 -B tests/run_tests.py --group all   # 两组合并；可追加 -v
 
 快组不依赖伪 systemd 或伪防火墙，验证配置编辑、SSH/UFW 解析、跳跃规划及独立发布包行为。慢组保留原有事务、失败回滚、安装、更新、卸载等测试，使用伪 systemd、软件包管理器和防火墙工具，不会修改本机真实部署。
 
-CI 对 PR 和推送到 main/master 都运行静态检查及 Debian 12 / Ubuntu 24.04 / Fedora 43 的完整测试（快组和慢组）；事务回滚等隔离系统回归不再等到合并后才执行。静态检查同时覆盖源码及生成的单文件发布脚本。APT/DNF 测试验证命令契约与回滚路径，容器运行不代表已经验证真实官方软件源安装或 systemd 服务管理。
+CI 对 PR 和推送到 main/master 都运行静态检查及 Ubuntu 26.04 的完整测试（快组和慢组）；事务回滚等隔离系统回归不再等到合并后才执行。静态检查同时覆盖源码及生成的单文件发布脚本。APT/DNF 测试验证命令契约与回滚路径，容器运行不代表已经验证真实官方软件源安装或 systemd 服务管理。
 
 每日及手动 nightly 使用固定版本、固定 SHA-256 的官方 sing-box 运行下方真实跳跃测试；缺少 namespace 权限时明确失败，不跳过。
 
@@ -751,7 +751,7 @@ python3 tests/hopping_integration.py --sing-box /usr/bin/sing-box
 │   ├── test_deploy.py         # 隔离系统生命周期回归（慢组）
 │   └── hopping_integration.py # 真实 Hysteria2 跳跃测试（network namespace）
 ├── .github/workflows/
-│   ├── ci.yml                # 静态检查与 Debian/Ubuntu/Fedora 测试
+│   ├── ci.yml                # 静态检查与 Ubuntu 26.04 测试
 │   ├── nightly.yml           # 固定真实内核的每日网络集成
 │   └── release.yml           # 手动构建与日期标签发布
 ├── requirements-dev.txt       # 固定开发检查工具；服务器无需安装

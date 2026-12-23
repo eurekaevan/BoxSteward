@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   static:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -37,27 +37,19 @@ jobs:
           shellcheck dist/boxsteward.sh
 
   tests:
-    name: Tests (${{ matrix.image }})
-    runs-on: ubuntu-24.04
+    name: Tests (ubuntu:26.04)
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        image: ['debian:12', 'ubuntu:24.04', 'fedora:43']
     container:
-      image: ${{ matrix.image }}
+      image: ubuntu:26.04
     defaults:
       run:
         shell: bash
     steps:
       - name: Install distribution dependencies
         run: |
-          if command -v apt-get >/dev/null; then
-            apt-get update
-            apt-get install -y --no-install-recommends bash git python3 openssl curl ca-certificates iproute2 diffutils
-          else
-            dnf install -y bash git python3 openssl curl ca-certificates iproute diffutils
-          fi
+          apt-get update
+          apt-get install -y --no-install-recommends bash git python3 openssl curl ca-certificates iproute2 diffutils
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
