@@ -439,7 +439,9 @@ sudo FIREWALL_CONFIRM=YES bash boxsteward.sh firewall-enable ufw
 sudo FIREWALL_CONFIRM=YES bash boxsteward.sh firewall-disable ufw
 ```
 
-- 脚本自动放行只管理自己记录的端口，不会删除无归属的旧规则。
+- `firewall-auto` 同时控制节点端口的自动放行和回收。关闭或开启开关都不会立即更改规则。重新开启后，执行一次 `apply` 即可补齐所需放行并回收停用期间遗留的规则，即使没有待应用修改也可以执行。**`apply` 会重启服务并应用所有暂存修改。**
+- 开启时，`apply` 先放行所需端口，确认服务重启和监听成功后，再对照当前配置和 `firewall-owned.json` 回收不再使用的脚本规则。TCP 和 UDP 分开计算，仍由其他入站使用的端口、已识别的 SSH 端口及无归属的规则保留。
+- 回收仅撤销脚本添加的放行规则，不会添加拒绝规则。其他放行规则或默认允许策略仍可能使该端口可达。
 - UFW / firewalld 规则会持久化。
 - 裸 nftables / iptables 规则仅在当前运行时生效。
 - 云防火墙 / 安全组需要单独配置。

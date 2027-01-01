@@ -3728,6 +3728,65 @@ TRANSACTION=''
         self.assertEqual(set(json.loads(self.firewall_state.read_text())['ufw']),{'ALLOW 22/tcp','ALLOW 8443/tcp','ALLOW 9443/udp'})
         self.assertEqual(len(json.loads(ledger.read_text())),2)
 
+    def check_firewall_reenable_cleanup(self, backend):
+        self.managed_node()
+        self.setup_firewall(backend,ufw=['ALLOW 22/tcp'])
+        ledger=self.app/'firewall-owned.json'
+        r=self.run_bash('apply_changes')
+        self.assertEqual(r.returncode,0,r.stderr)
+        original=json.loads(self.firewall_state.read_text())
+        r=self.run_bash('set_firewall_auto false\nstage_changes set_node ports\napply_changes\nset_firewall_auto true',
+                        VLESS_PORT='9443',HY2_PORT='8443')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(json.loads(self.firewall_state.read_text()),original)
+        r=self.run_bash('apply_changes')
+        self.assertEqual(r.returncode,0,r.stderr)
+        current=json.loads(ledger.read_text())
+        self.assertEqual({(e['proto'],e['port']) for e in current},{('tcp',9443),('udp',8443)})
+        state=json.loads(self.firewall_state.read_text())
+        if backend=='ufw':
+            self.assertEqual(set(state['ufw']),{'ALLOW 22/tcp','ALLOW 9443/tcp','ALLOW 8443/udp'})
+        elif backend=='firewalld':
+            self.assertEqual({k.split(':')[-1] for k in state['firewalld']},{'9443/tcp','8443/udp'})
+        elif backend=='nft':
+            self.assertEqual({(e['protocol'],e['port']) for e in state['nft']},{('tcp','9443'),('udp','8443')})
+        else:
+            self.assertEqual({k.rsplit(':',1)[0] for k in state['iptables']},{'tcp:9443','udp:8443'})
+        r=self.run_bash('apply_changes')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(json.loads(self.firewall_state.read_text()),state)
+        self.assertEqual(json.loads(ledger.read_text()),current)
+
+    def test_reenable_cleanup_ufw(self): self.check_firewall_reenable_cleanup('ufw')
+    def test_reenable_cleanup_firewalld(self): self.check_firewall_reenable_cleanup('firewalld')
+    def test_reenable_cleanup_nft(self): self.check_firewall_reenable_cleanup('nft')
+    def test_reenable_cleanup_iptables(self): self.check_firewall_reenable_cleanup('iptables')
+
+    def test_reconcile_preserves_ssh_and_reassigned_ufw_rule(self):
+        self.managed_node()
+        self.setup_firewall('ufw')
+        result=self.run_bash('apply_changes')
+        self.assertEqual(result.returncode,0,result.stderr)
+        state=json.loads(self.firewall_state.read_text())
+        state['ufw_markers']['9443/udp']+='-admin'
+        self.firewall_state.write_text(json.dumps(state))
+        result=self.run_bash("""stage_changes set_node ports
+ss() {
+  if [[ "$*" == *-lntup* ]]; then
+    echo 'tcp LISTEN 0 128 0.0.0.0:8443 0.0.0.0:* users:(("sshd",pid=456))'
+  else
+    echo 'LISTEN users:(("sing-box",pid=123))'
+  fi
+}
+apply_changes""",VLESS_PORT='15443',HY2_PORT='16443')
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('保留 SSH 使用的 TCP/8443',result.stderr)
+        self.assertEqual(set(json.loads(self.firewall_state.read_text())['ufw']),
+                         {'ALLOW 8443/tcp','ALLOW 9443/udp','ALLOW 15443/tcp','ALLOW 16443/udp'})
+        self.assertEqual({r['port'] for r in json.loads((self.app/'firewall-owned.json').read_text())},
+                         {15443,16443})
+        self.assertNotIn('"delete"',(self.root/'firewall.log').read_text())
+
     def test_firewall_malformed_automation_setting_fails_before_rule_mutation(self):
         self.managed_node();initial=self.setup_firewall('ufw')
         (self.app/'firewall-settings.json').write_text('{"automatic_ports":"false"}')

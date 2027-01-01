@@ -280,6 +280,8 @@ def ownership():
     import json
     import os
     import pathlib
+    import re
+    import shlex
     import subprocess
     import sys
     import tempfile
@@ -319,8 +321,9 @@ def ownership():
                 if staging.exists():
                     staging.unlink()
 
-    def matching_nft(record):
-        rules = json.loads(run(["nft", "-j", "list", "ruleset"]).stdout)["nftables"]
+    def matching_nft(record, rules=None):
+        if rules is None:
+            rules = json.loads(run(["nft", "-j", "list", "ruleset"]).stdout)["nftables"]
         found = []
         for item in rules:
             r = item.get("rule", {})
@@ -401,10 +404,19 @@ def ownership():
     def exists(record):
         backend = record["backend"]
         if backend == "ufw":
-            return any(
-                record["marker"] in line and f"{record['port']}/{record['proto']}" in line
-                for line in run(["ufw", "show", "added"]).stdout.splitlines()
-            )
+            entry = f"{record['port']}/{record['proto']}"
+            for line in run(["ufw", "show", "added"]).stdout.splitlines():
+                if record["marker"] not in line:
+                    continue
+                args = shlex.split(line)
+                if args[-2:] != ["comment", record["marker"]] or "allow" not in args:
+                    continue
+                pairs = set(zip(args, args[1:], strict=False))
+                if entry in args or (
+                    ("proto", record["proto"]) in pairs and ("port", str(record["port"])) in pairs
+                ):
+                    return True
+            return False
         if backend == "firewalld":
             args = command(record, True)
             args[-1] = args[-1].replace("--add-port=", "--query-port=")
@@ -422,6 +434,19 @@ def ownership():
         sys.exit()
 
     old = json.loads(ledger.read_text()) if ledger.exists() else []
+    if mode in ("existing-nft", "existing-iptables"):
+        # The ledger survives a reboot, but native firewall rules may not.
+        rules = json.load(sys.stdin)["nftables"] if mode == "existing-nft" else None
+        for record in old:
+            if mode != "existing-" + record["backend"]:
+                continue
+            entry = f"{record['port']}/{record['proto']}"
+            if rules is not None:
+                if matching_nft(record, rules):
+                    print(record["family"], record["table"], record["chain"], entry)
+            elif exists(record):
+                print(entry)
+        return
     new = []
     marker = context.require("FW_MARK")
     journal = pathlib.Path(context.require("TEMP")) / "firewall.undo"
@@ -468,10 +493,10 @@ def ownership():
                 sys.exit("无法识别本次新增的 nftables 端口规则。")
     retired = set()
     legacy = len(sys.argv) in (3, 4, 5, 6)
-    if legacy or context.get("FW_PREVIOUS_ENDPOINTS"):
+    if mode == "reconcile" or legacy or context.get("FW_PREVIOUS_ENDPOINTS"):
         current = set()
         previous = set()
-        if context.get("FW_CONFIG_ENDPOINTS"):
+        if mode == "reconcile" or context.get("FW_CONFIG_ENDPOINTS"):
             current = {
                 (parts[0], int(parts[1]))
                 for line in context.require("FW_CONFIG_ENDPOINTS").splitlines()
@@ -500,6 +525,9 @@ def ownership():
             for line in context.get("FW_PREVIOUS_ENDPOINTS", "").splitlines()
             if len(parts := line.split()) >= 2
         )
+        if mode == "reconcile":
+            # Changes made while automation was off are absent from the last config.
+            previous.update((record["proto"], record["port"]) for record in old)
         retired = previous - current
         if not ledger.exists() and retired:
             print(
@@ -513,8 +541,6 @@ def ownership():
         if backend == "firewalld":
             return
         if backend == "ufw":
-            import re
-
             rows = [
                 line
                 for line in run(["ufw", "status", "numbered"]).stdout.splitlines()
@@ -523,17 +549,20 @@ def ownership():
                 and re.search(r"\sIN\s", line)
             ]
             for line in rows:
-                if record["marker"] in line and f"{record['port']}/{record['proto']}" in line:
+                rule, _, comment = line.partition("#")
+                if (
+                    comment.strip() == record["marker"]
+                    and f"{record['port']}/{record['proto']}" in rule.split()
+                    and "ALLOW" in rule.split()
+                ):
                     return
                 if re.search(r"\sALLOW\s+IN\s", line) and line.rstrip().endswith(
                     context.require("FW_SSH_MARK")
                 ):
                     continue  # The SSH ACCEPT safeguard may precede unrelated node ACCEPT rules.
-                if not any(marker in line for marker in known_markers):
+                if comment.strip() not in known_markers:
                     break
         elif backend == "iptables":
-            import shlex
-
             for line in run(["iptables", "-w", "-S", "INPUT"]).stdout.splitlines():
                 args = shlex.split(line)
                 if args[:2] != ["-A", "INPUT"]:
@@ -561,6 +590,18 @@ def ownership():
                     break
         sys.exit("旧端口规则前存在非本脚本的规则，拒绝改变其顺序；请先手动清理该旧端口规则。")
 
+    protected = set()
+    if mode == "reconcile":
+        for key in ("SSH_CONNECTION", "SSH_CLIENT"):
+            fields = context.get(key, "").split()
+            if fields and fields[-1].isdigit():
+                protected.add(int(fields[-1]))
+        for line in context.get("SSH_LISTENERS", "").splitlines():
+            if re.search(r'\("(?:sshd|sshd-session|dropbear)"[,)]', line):
+                match = re.search(r"^tcp6?\s+LISTEN\s+\d+\s+\d+\s+\S+:(\d+)\s", line)
+                if match:
+                    protected.add(int(match[1]))
+
     remaining = []
     removed = []
     for record in old:
@@ -568,6 +609,9 @@ def ownership():
             remaining.append(record)
             continue
         if not exists(record):
+            continue
+        if record["proto"] == "tcp" and record["port"] in protected:
+            print(f"保留 SSH 使用的 TCP/{record['port']}，移出节点管理。", file=sys.stderr)
             continue
         leading_owned(record)
         removed.append(record)
@@ -589,6 +633,9 @@ def ownership():
         else:
             run(command(record, False))
     save(ledger, remaining + new)
+    if removed and mode == "reconcile":
+        closed = {f"{r['proto'].upper()}/{r['port']}" for r in removed}
+        print("已撤销脚本放行规则：" + "、".join(sorted(closed)), file=sys.stderr)
 
 
 def nft_handles():

@@ -362,7 +362,7 @@ usage() {
   discard-pending      丢弃待应用修改；非交互需 DISCARD_CONFIRM=YES
   summary              显示真实服务/版本、已确认运行配置及待应用配置
   firewall-status / firewall-details  查看防火墙状态及规则详情
-  firewall-auto true|false  开关脚本自动放行（保留现有规则，下次 apply 生效）
+  firewall-auto true|false  开关端口自动放行和回收（保留现有规则，下次 apply 生效）
   firewall-enable / firewall-disable [ufw|firewalld]  系统开关，需明确 YES 确认
     启用前检测并预先放行实际 SSH 端口；无法确认或核实放行规则时拒绝启用。
   set-ports            修改端口，默认保留当前值；可传 VLESS_PORT、HY2_PORT、ANYTLS_PORT、TUIC_PORT
@@ -911,14 +911,17 @@ open_firewall() {
     log 'firewalld: requested ports allowed in active/default zones (runtime and permanent; no global reload).'
     return
   fi
+  local existing
   if command -v nft >/dev/null; then
     rules="$(nft -j list ruleset)"
     chains="$(python_module firewall nft_chains <<< "$rules")"
     if [[ -n "$chains" ]]; then
       printf '%s\n' "$FW_MARK" > "$TEMP/nft.marker"
       FW_NFT=1
+      existing="$(python_module firewall ownership existing-nft <<< "$rules")"
       while read -r family table chain; do
         for entry in "${endpoints[@]}"; do
+          [[ $'\n'"$existing"$'\n' != *$'\n'"$family $table $chain $entry"$'\n'* ]] || continue
           port="${entry%/*}"; proto="${entry#*/}"
           nft insert rule "$family" "$table" "$chain" meta nfproto ipv4 "$proto" dport "$port" accept comment "\"$FW_MARK\""
         done
@@ -932,7 +935,9 @@ open_firewall() {
     if (( FW_NFT )) && [[ "$output" == *nf_tables* ]]; then return; fi
     rules="$(iptables -w -S INPUT)"
     if grep -Eq '^-P INPUT DROP$|^-A INPUT ' <<< "$rules"; then
+      existing="$(python_module firewall ownership existing-iptables)"
       for entry in "${endpoints[@]}"; do
+        [[ $'\n'"$existing"$'\n' != *$'\n'"$entry"$'\n'* ]] || continue
         port="${entry%/*}"; proto="${entry#*/}"
         FW_UNDO+=("iptables $proto $port")
         printf '%s\n' "${FW_UNDO[@]}" > "$TEMP/firewall.undo"
@@ -1002,13 +1007,13 @@ set_firewall_auto() {
   local value="${1:-}" current answer
   current="$(firewall_auto)"
   if [[ -z "$value" && -t 0 ]]; then
-    ui info "当前自动放行端口：$current；关闭后保留现有规则。"
+    ui info "当前自动放行与回收端口：$current；关闭后保留现有规则。"
     read -r -p '1 开启，2 关闭，0 返回：' answer
     case "$answer" in 1) value=true ;; 2) value=false ;; 0) return 0 ;; *) die '无效选择。' ;; esac
   fi
   [[ "$value" == true || "$value" == false ]] || die '用法：firewall-auto true|false。'
   firewall_auto "$value" >/dev/null
-  success "自动放行端口：$value。设置立即保存，现有规则不变；下次应用配置时生效。"
+  success "自动放行与回收端口：$value。设置立即保存，现有规则不变；下次应用配置时生效。"
 }
 
 firewall_status() {
@@ -1017,7 +1022,7 @@ firewall_status() {
   automatic="$(firewall_auto)"
   printf '\n'
   ui title '  ╭─ 防火墙状态 ──────────────────────────────'
-  ui info "  │  脚本自动放行端口：$automatic"
+  ui info "  │  脚本自动放行端口：$automatic（同时控制旧规则回收）"
   python_module firewall status "${1:-summary}" "$APP/firewall-owned.json" | sed 's/^/  │  /'
   ui muted '  ╰─ 云安全组不在本机防火墙状态内，请在云平台单独核对。'
 }
@@ -1416,7 +1421,9 @@ apply_changes() {
   if [[ -f "$TEMP/hopping-plan.json" ]]; then apply_hopping_plan; fi
   open_firewall
   restart_checked
-  update_firewall_ownership
+  # shellcheck disable=SC2034 # Passed to Python through the context stream.
+  local SSH_LISTENERS="${OCCUPIED_PORTS:-}"
+  update_firewall_ownership reconcile
   export_client_files
   record_runtime_state
   if [[ ! -f "$APP/client/EXPORT-ERROR.txt" ]]; then show_node_details; fi
@@ -1917,6 +1924,7 @@ update_firewall_ownership() {
     [[ "$automatic" == true ]] || return 0
   fi
   FW_RESTORE="$TEMP/firewall-restore.json"
+  if [[ ${1:-} == reconcile && ! -f "$CONFIG" ]]; then die '配置缺失，拒绝回收端口规则。'; fi
   FW_CONFIG_ENDPOINTS=''
   if [[ "${1:-}" != restore && "${1:-}" != remove-all && -f "$CONFIG" ]]; then
     # shellcheck disable=SC2034 # Sent to Python through the versioned context stream.
@@ -2399,10 +2407,10 @@ protocol_creation_menu() {
 
 firewall_menu() {
   run_menu '防火墙 · 状态与开关' firewall-status \
-    '脚本自动放行端口' @group \
+    '节点端口自动管理（放行与回收）' @group \
     '查看状态和完整规则详情' firewall-details \
-    '开启脚本自动放行端口（现有规则不变）' firewall-auto-on \
-    '关闭脚本自动放行端口（保留现有规则）' firewall-auto-off \
+    '开启自动放行与回收（下次应用时执行）' firewall-auto-on \
+    '关闭自动放行与回收（保留现有规则）' firewall-auto-off \
     '系统防火墙（需确认）' @group \
     '开启系统防火墙（需确认）' firewall-enable \
     '关闭系统防火墙（需确认）' firewall-disable
