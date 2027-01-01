@@ -38,6 +38,91 @@ def configure_proxy(outbound, prefix, environment):
     return outbound
 
 
+def managed_inbound(kind, e, p):
+    """Build the same single-user seed for installation and subsequent additions."""
+    if kind == "vless":
+        resolver = {"server": "local", "strategy": "ipv4_only", "timeout": "3s"}
+        item = {
+            "type": "vless",
+            "tag": "vless-reality",
+            "listen": "0.0.0.0",  # noqa: S104 - proxy must accept remote clients
+            "listen_port": int(e["VLESS_PORT"]),
+            "users": [{"name": "main", "uuid": e["UUID"], "flow": "xtls-rprx-vision"}],
+            "tls": {
+                "enabled": True,
+                "server_name": e["REALITY_DOMAIN"],
+                "reality": {
+                    "enabled": True,
+                    "handshake": {
+                        "server": e["REALITY_DOMAIN"],
+                        "server_port": 443,
+                        "domain_resolver": resolver,
+                        "connect_timeout": "5s",
+                    },
+                    "private_key": e["REALITY_PRIVATE"],
+                    "short_id": [e["SHORT_ID"]],
+                    "max_time_difference": "1m",
+                },
+            },
+        }
+    elif kind == "hysteria2":
+        item = {
+            "type": "hysteria2",
+            "tag": "hysteria2",
+            "listen": "0.0.0.0",  # noqa: S104 - proxy must accept remote clients
+            "listen_port": int(e["HY2_PORT"]),
+            "bbr_profile": e["HY2_BBR_PROFILE"],
+            "ignore_client_bandwidth": True,
+            "users": [{"name": "main", "password": e["HY2_PASS"]}],
+            "obfs": {"type": "salamander", "password": e["HY2_OBFS_PASS"]},
+            "tls": {
+                "enabled": True,
+                "server_name": e.get("HY2_SNI") or e["REALITY_DOMAIN"],
+                "alpn": ["h3"],
+                "certificate_path": str(p / "tls/hy2.crt"),
+                "key_path": str(p / "tls/hy2.key"),
+            },
+        }
+    elif kind == "anytls":
+        item = {
+            "type": "anytls",
+            "tag": "anytls",
+            "listen": "0.0.0.0",  # noqa: S104 - proxy must accept remote clients
+            "listen_port": int(e["ANYTLS_PORT"]),
+            "users": [{"name": "main", "password": e["ANYTLS_PASS"]}],
+            "tls": {
+                "enabled": True,
+                "server_name": e.get("ANYTLS_SNI") or e["REALITY_DOMAIN"],
+                "certificate_path": str(p / "tls/anytls.crt"),
+                "key_path": str(p / "tls/anytls.key"),
+            },
+        }
+    elif kind == "tuic":
+        item = {
+            "type": "tuic",
+            "tag": "tuic",
+            "listen": "0.0.0.0",  # noqa: S104 - proxy must accept remote clients
+            "listen_port": int(e["TUIC_PORT"]),
+            "users": [{"name": "main", "uuid": e["TUIC_UUID"], "password": e["TUIC_PASS"]}],
+            "congestion_control": "bbr",
+            "auth_timeout": "3s",
+            "zero_rtt_handshake": False,
+            "heartbeat": "10s",
+            "disable_path_mtu_discovery": False,
+            "tls": {
+                "enabled": True,
+                "server_name": e.get("TUIC_SNI") or e["REALITY_DOMAIN"],
+                "alpn": ["h3"],
+                "certificate_path": str(p / "tls/tuic.crt"),
+                "key_path": str(p / "tls/tuic.key"),
+            },
+        }
+    else:
+        raise ValueError("未知协议。")
+    item["tls"]["handshake_timeout"] = e["DEFAULT_TLS_HANDSHAKE_TIMEOUT"]
+    return item
+
+
 def generate():
     import json
     import pathlib
@@ -76,46 +161,9 @@ def generate():
             "strategy": "ipv4_only",
         },
         "inbounds": [
-            {
-                "type": "vless",
-                "tag": "vless-reality",
-                "listen": "0.0.0.0",  # noqa: S104 - proxy must accept remote clients
-                "listen_port": int(e["VLESS_PORT"]),
-                "users": [{"name": "main", "uuid": e["UUID"], "flow": "xtls-rprx-vision"}],
-                "tls": {
-                    "enabled": True,
-                    "server_name": e["REALITY_DOMAIN"],
-                    "reality": {
-                        "enabled": True,
-                        "handshake": {
-                            "server": e["REALITY_DOMAIN"],
-                            "server_port": 443,
-                            "domain_resolver": resolver,
-                            "connect_timeout": "5s",
-                        },
-                        "private_key": e["REALITY_PRIVATE"],
-                        "short_id": [e["SHORT_ID"]],
-                        "max_time_difference": "1m",
-                    },
-                },
-            },
-            {
-                "type": "hysteria2",
-                "tag": "hysteria2",
-                "listen": "0.0.0.0",  # noqa: S104 - proxy must accept remote clients
-                "listen_port": int(e["HY2_PORT"]),
-                "bbr_profile": e["HY2_BBR_PROFILE"],
-                "ignore_client_bandwidth": True,
-                "users": [{"name": "main", "password": e["HY2_PASS"]}],
-                "obfs": {"type": "salamander", "password": e["HY2_OBFS_PASS"]},
-                "tls": {
-                    "enabled": True,
-                    "server_name": e["REALITY_DOMAIN"],
-                    "alpn": ["h3"],
-                    "certificate_path": str(p / "tls/hy2.crt"),
-                    "key_path": str(p / "tls/hy2.key"),
-                },
-            },
+            managed_inbound(kind, e, p)
+            for kind in identities.PROTOCOLS
+            if kind in ("vless", "hysteria2") or e.get(kind.upper() + "_PORT")
         ],
         "outbounds": [
             {"type": "direct", "tag": "direct"},
@@ -132,47 +180,8 @@ def generate():
             "cache_file": {"enabled": True, "path": str(p / "cache.db"), "store_dns": True}
         },
     }
-    if e.get("ANYTLS_PORT"):
-        config["inbounds"].append(
-            {
-                "type": "anytls",
-                "tag": "anytls",
-                "listen": "0.0.0.0",  # noqa: S104 - proxy must accept remote clients
-                "listen_port": int(e["ANYTLS_PORT"]),
-                "users": [{"name": "main", "password": e["ANYTLS_PASS"]}],
-                "tls": {
-                    "enabled": True,
-                    "server_name": e.get("ANYTLS_SNI") or e["REALITY_DOMAIN"],
-                    "certificate_path": str(p / "tls/anytls.crt"),
-                    "key_path": str(p / "tls/anytls.key"),
-                },
-            }
-        )
-    if e.get("TUIC_PORT"):
-        config["inbounds"].append(
-            {
-                "type": "tuic",
-                "tag": "tuic",
-                "listen": "0.0.0.0",  # noqa: S104 - proxy must accept remote clients
-                "listen_port": int(e["TUIC_PORT"]),
-                "users": [{"name": "main", "uuid": e["TUIC_UUID"], "password": e["TUIC_PASS"]}],
-                "congestion_control": "bbr",
-                "auth_timeout": "3s",
-                "zero_rtt_handshake": False,
-                "heartbeat": "10s",
-                "disable_path_mtu_discovery": False,
-                "tls": {
-                    "enabled": True,
-                    "server_name": e.get("TUIC_SNI") or e["REALITY_DOMAIN"],
-                    "alpn": ["h3"],
-                    "certificate_path": str(p / "tls/tuic.crt"),
-                    "key_path": str(p / "tls/tuic.key"),
-                },
-            }
-        )
     for item in config["inbounds"]:
         identities.populate(item)
-        item["tls"]["handshake_timeout"] = e["DEFAULT_TLS_HANDSHAKE_TIMEOUT"]
 
     identities.validate(config)
 

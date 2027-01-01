@@ -36,6 +36,11 @@ exec(compile(sources["identities"], "identities.py", "exec"), identities.__dict_
 sys.modules["boxsteward.identities"] = identities
 package.identities = identities
 name, action = sys.argv[1:3]
+if name == "nodes":
+    configuration = types.ModuleType("boxsteward.configuration")
+    exec(compile(sources["configuration"], "configuration.py", "exec"), configuration.__dict__)
+    sys.modules["boxsteward.configuration"] = configuration
+    package.configuration = configuration
 sys.argv = [name, *sys.argv[3:]]
 module = types.ModuleType("boxsteward." + name)
 exec(compile(sources[name], name + ".py", "exec"), module.__dict__)

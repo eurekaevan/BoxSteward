@@ -126,6 +126,19 @@ def run():
         if fixed:
             identities.validate(c)
         return
+    if action == "menu-identities":
+        rotating = sys.argv[2] == "rotate-identity"
+        if rotating and not fixed:
+            sys.exit("请先迁移到固定身份。")
+        compat = identities.validate(c) if fixed else False
+        if not rotating:
+            sys.stdout.write("全部身份\0identity:all\0")
+        if fixed:
+            for name in identities.EXITS:
+                sys.stdout.write(f"{name}\0identity:{name}\0")
+            if compat:
+                sys.stdout.write("main（兼容）\0identity:main\0")
+        return
     if action == "rotate-identity":
         if not fixed:
             sys.exit("请先迁移到固定身份。")
@@ -207,6 +220,8 @@ def run():
                 )
                 if owned:
                     emit("关闭端口跳跃", "disable-hopping")
+            if len(c["inbounds"]) > 1:
+                emit("删除此入站（应用后旧节点失效）", "remove-current")
             sys.exit()
         pointer = sys.argv[3]
         value = item
@@ -255,7 +270,7 @@ def run():
             )
         sys.exit()
 
-    if action in ("extract-inbound", "replace-inbound"):
+    if action in ("extract-inbound", "replace-inbound", "remove-inbound", "removal-label"):
         selector = sys.argv[2]
         matches = [
             (index, item)
@@ -268,15 +283,100 @@ def run():
                 for index, item in enumerate(c.get("inbounds", []))
                 if item.get("tag") == selector
             ]
+        by_type = [
+            (index, item)
+            for index, item in enumerate(c.get("inbounds", []))
+            if item.get("type") == selector
+        ]
         if not matches:
-            matches = [
-                (index, item)
-                for index, item in enumerate(c.get("inbounds", []))
-                if item.get("type") == selector
-            ]
+            matches = by_type
+        elif action in ("remove-inbound", "removal-label") and by_type and matches != by_type:
+            sys.exit("标签与协议选择存在歧义，请在菜单中选择具体入站或指定 @序号。")
         if len(matches) != 1:
             sys.exit("请选择唯一的现有入站标签。")
         index, old = matches[0]
+        if action in ("remove-inbound", "removal-label"):
+            if len(c["inbounds"]) <= 1:
+                sys.exit("至少保留一个入站；如需停用全部节点，请停止服务。")
+            kind, tag = old.get("type"), old.get("tag")
+            if action == "removal-label":
+                print(f"{kind} · {tag or selector} · 端口 {old.get('listen_port', '无')}")
+                return
+            if not context.get("LIVE_APP") or app == pathlib.Path(context["LIVE_APP"]):
+                sys.exit("只能在待应用区删除入站。")
+            del c["inbounds"][index]
+
+            def referenced(value):
+                if isinstance(value, list):
+                    return any(referenced(x) for x in value)
+                if not isinstance(value, dict):
+                    return False
+                for key, child in value.items():
+                    if key in ("inbound", "detour") and (
+                        child == tag or isinstance(child, list) and tag in child
+                    ):
+                        return True
+                    if referenced(child):
+                        return True
+                return False
+
+            if tag and referenced(c):
+                sys.exit("路由、DNS 或其他配置仍引用此入站，请先处理引用。")
+            if fixed:
+                identities.validate(c)
+            if kind == "hysteria2":
+                hop_path = app / "hopping.json"
+                if hop_path.exists():
+                    hop = json.loads(hop_path.read_text())
+                    if hop.get("base_port") == old.get("listen_port"):
+                        hop.update(enabled=False, ports=[])
+                        write_json(hop_path, hop)
+
+            # Only retire the standard pair when neither file is shared.
+            if kind in ("hysteria2", "anytls", "tuic"):
+                stem = "hy2" if kind == "hysteria2" else kind
+                tls = old.get("tls") or {}
+                pair = [app / "tls" / (stem + ext) for ext in (".crt", ".key")]
+                paths = [tls.get(key) for key in ("certificate_path", "key_path")]
+                live = pathlib.Path(context["LIVE_APP"])
+                protected = {
+                    (root / "tls" / f.name).resolve() for root in (live, app) for f in pair
+                }
+
+                def uses_pair(value):
+                    if isinstance(value, dict):
+                        return any(uses_pair(x) for x in value.values())
+                    if isinstance(value, list):
+                        return any(uses_pair(x) for x in value)
+                    return (
+                        isinstance(value, str)
+                        and value.startswith("/")
+                        and pathlib.Path(value).resolve() in protected
+                    )
+
+                if (
+                    paths == list(map(str, pair))
+                    and not any(f.is_symlink() for f in pair)
+                    and not uses_pair(c)
+                ):
+                    for f in pair:
+                        f.unlink(missing_ok=True)
+
+            # Discard aggregate exports even if regeneration will be unavailable.
+            client = app / "client"
+            stale = {"boxforge.json", "nodes.txt", "node-info.txt", "proxies.yaml"}
+            if kind in identities.PROTOCOLS:
+                base = "vless-reality" if kind == "vless" else kind
+                for suffix in ("", *("-" + name for name in identities.EXITS)):
+                    stale.add(base + suffix + ".outbound.json")
+                    if kind in ("anytls", "tuic"):
+                        stale.add(base + suffix + ".crt")
+                if kind == "hysteria2":
+                    stale.add("hy2.crt")
+            for filename in stale:
+                (client / filename).unlink(missing_ok=True)
+            write_json(p, c)
+            return
         if action == "extract-inbound":
             print(json.dumps(old, indent=2, ensure_ascii=False))
             sys.exit()
@@ -1047,60 +1147,38 @@ def run():
         mode = sys.argv[2]
         compat = identities.validate(c) if fixed else False
         e = context
-        if mode in ("ports", "credentials", "rotate") and (not v or not h):
-            sys.exit("此批量快捷操作需要 VLESS 和 HY2；请通过协议子菜单逐项修改已有入站。")
+        if mode in ("ports", "credentials", "rotate") and not any((v, h, a, u)):
+            sys.exit("没有可修改的受管协议。")
         if mode in ("regenerate-vless", "regenerate-hysteria2", "bbr") and not (
             v if mode == "regenerate-vless" else h
         ):
             sys.exit("配置中不存在要修改的协议。")
-        if mode == "add-anytls":
-            if a:
-                sys.exit("AnyTLS 已存在，请使用修改端口、SNI 或凭据功能。")
-            a = {
-                "type": "anytls",
-                "tag": new_inbound_tag("anytls"),
-                "listen": "0.0.0.0",  # noqa: S104 - proxy must accept remote clients
-                "listen_port": int(e["ANYTLS_PORT"]),
-                "users": [{"name": "main", "password": e["ANYTLS_PASS"]}],
-                "tls": {
-                    "enabled": True,
-                    "handshake_timeout": e["DEFAULT_TLS_HANDSHAKE_TIMEOUT"],
-                    "server_name": e["ANYTLS_SNI"],
-                    "certificate_path": str(app / "tls/anytls.crt"),
-                    "key_path": str(app / "tls/anytls.key"),
-                },
-            }
-            c["inbounds"].append(a)
-        elif mode == "add-tuic":
-            if u:
-                sys.exit("TUIC 已存在，请修改现有协议。")
-            u = {
-                "type": "tuic",
-                "tag": new_inbound_tag("tuic"),
-                "listen": "0.0.0.0",  # noqa: S104 - proxy must accept remote clients
-                "listen_port": int(e["TUIC_PORT"]),
-                "users": [{"name": "main", "uuid": e["TUIC_UUID"], "password": e["TUIC_PASS"]}],
-                "congestion_control": "bbr",
-                "auth_timeout": "3s",
-                "zero_rtt_handshake": False,
-                "heartbeat": "10s",
-                "disable_path_mtu_discovery": False,
-                "tls": {
-                    "enabled": True,
-                    "server_name": e["TUIC_SNI"],
-                    "alpn": ["h3"],
-                    "handshake_timeout": e["DEFAULT_TLS_HANDSHAKE_TIMEOUT"],
-                    "certificate_path": str(app / "tls/tuic.crt"),
-                    "key_path": str(app / "tls/tuic.key"),
-                },
-            }
-            c["inbounds"].append(u)
+        if mode.startswith("add-"):
+            from boxsteward.configuration import managed_inbound
+
+            kind = mode.removeprefix("add-")
+            if kind not in identities.PROTOCOLS or any(i.get("type") == kind for i in c["inbounds"]):
+                sys.exit("协议不存在或已安装。")
+            added = managed_inbound(kind, e, app)
+            added["tag"] = new_inbound_tag(added["tag"])
+            validate_server_name(added["tls"]["server_name"], kind)
+            if kind == "hysteria2" and added["bbr_profile"] not in (
+                "standard", "conservative", "aggressive"
+            ):
+                sys.exit("BBR 档位必须是 standard、conservative 或 aggressive。")
+            if kind != "vless":
+                if not added["users"][0]["password"]:
+                    sys.exit("密码不能为空。")
+                if action == "validate":
+                    for key in ("certificate_path", "key_path"):
+                        path = pathlib.Path(added["tls"][key])
+                        if path.exists() or path.is_symlink():
+                            sys.exit(f"证书或私钥路径已占用，拒绝覆盖：{path}")
+            c["inbounds"].append(added)
         elif mode == "ports":
-            if u:
-                u["listen_port"] = int(e["TUIC_PORT"])
-            v["listen_port"], h["listen_port"] = int(e["VLESS_PORT"]), int(e["HY2_PORT"])
-            if a:
-                a["listen_port"] = int(e["ANYTLS_PORT"])
+            for item, key in ((v, "VLESS"), (h, "HY2"), (a, "ANYTLS"), (u, "TUIC")):
+                if item:
+                    item["listen_port"] = int(e[key + "_PORT"])
         elif mode == "sni":
             if not any((v, h, a, u)):
                 sys.exit("配置中不存在可批量修改 SNI 的受管协议。")
@@ -1130,16 +1208,18 @@ def run():
                             sys.exit(f"{label} 证书由外部路径管理，请先手动处理证书再修改 SNI。")
                 item.setdefault("tls", {})["server_name"] = e[key]
         elif mode in ("credentials", "rotate"):
-            primary(v)["uuid"] = str(uuid.UUID(e["UUID"]))
-            if not e["HY2_PASS"] or not e["HY2_OBFS_PASS"]:
-                sys.exit("HY2 认证密码和混淆密码不能为空。")
-            primary(h)["password"] = e["HY2_PASS"]
-            h["obfs"] = {"type": "salamander", "password": e["HY2_OBFS_PASS"]}
+            if v:
+                primary(v)["uuid"] = str(uuid.UUID(e["UUID"]))
+            if h:
+                if not e["HY2_PASS"] or not e["HY2_OBFS_PASS"]:
+                    sys.exit("HY2 认证密码和混淆密码不能为空。")
+                primary(h)["password"] = e["HY2_PASS"]
+                h["obfs"] = {"type": "salamander", "password": e["HY2_OBFS_PASS"]}
             if a:
                 primary(a)["password"] = e["ANYTLS_PASS"]
             if u:
                 primary(u).update(uuid=str(uuid.UUID(e["TUIC_UUID"])), password=e["TUIC_PASS"])
-            if mode == "rotate":
+            if mode == "rotate" and v:
                 v["tls"]["reality"].update(
                     private_key=e["REALITY_PRIVATE"], short_id=[e["SHORT_ID"]]
                 )
@@ -1198,7 +1278,7 @@ def run():
         else:
             sys.exit("未知配置修改操作。")
         if fixed:
-            if mode in ("add-anytls", "add-tuic"):
+            if mode.startswith("add-"):
                 identities.populate(c["inbounds"][-1], compat)
             if mode == "rotate" or mode.startswith("regenerate-"):
                 for item in c["inbounds"]:
@@ -1220,6 +1300,14 @@ def run():
             if not primary(a)["password"]:
                 sys.exit("AnyTLS 密码不能为空。")
             validate_server_name(a["tls"]["server_name"], "ANYTLS_SNI")
+        if mode == "ports" or mode.startswith("add-"):
+            targets = [added] if mode.startswith("add-") else [v, h, a, u]
+            for target in filter(None, targets):
+                if not 1 <= target["listen_port"] <= 65535:
+                    sys.exit("监听端口必须在 1-65535 内。")
+                for item in c["inbounds"]:
+                    if item is not target and listener_conflict(item, target):
+                        sys.exit("同类传输协议监听地址与端口冲突。")
         if action == "validate":
             print("unchanged" if c == original else "changed")
             sys.exit()

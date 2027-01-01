@@ -505,6 +505,28 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(release.stdout, original.stdout)
         self.assertIn("UDP 45678", release.stdout)
 
+    def test_release_adds_and_removes_protocol_without_source_modules(self):
+        pending = self.root / "pending"
+        pending.mkdir()
+        config = pending / "config.json"
+        original = {"inbounds": [{"type": "anytls", "tag": "existing"}]}
+        original["inbounds"][0].update(
+            listen_port=8443, users=[{"password": "example"}], tls={"server_name": "example.com"}
+        )
+        config.write_text(json.dumps(original))
+        body = f"""
+LIVE_APP={shlex.quote(str(self.root))}
+APP={shlex.quote(str(pending))}
+CONFIG={shlex.quote(str(config))}
+HY2_PASS=demo HY2_OBFS_PASS=demo HY2_SNI=example.com
+node_config validate add-hysteria2
+node_config update add-hysteria2
+node_config remove-inbound hysteria2
+"""
+        result = self.run_function(self.release, body)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(config.read_text()), original)
+
     def test_installed_release_can_copy_itself_and_keep_arguments(self):
         output = self.root / "copied.sh"
         result = self.run_function(

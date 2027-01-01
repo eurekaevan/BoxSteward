@@ -366,7 +366,10 @@ usage() {
   firewall-enable / firewall-disable [ufw|firewalld]  系统开关，需明确 YES 确认
     启用前检测并预先放行实际 SSH 端口；无法确认或核实放行规则时拒绝启用。
   set-ports            修改端口，默认保留当前值；可传 VLESS_PORT、HY2_PORT、ANYTLS_PORT、TUIC_PORT
-  add-anytls           为旧部署添加 AnyTLS；可传 ANYTLS_PORT、NEW_ANYTLS_SNI、NEW_ANYTLS_PASS
+  remove-protocol 标签或协议  暂存删除一个入站，至少保留一个；apply 后对应节点失效
+  add-vless            添加 VLESS Reality，可传 VLESS_PORT、NEW_REALITY_DOMAIN
+  add-hysteria2        添加 Hysteria2，可传 HY2_PORT、NEW_HY2_SNI、HY2_BBR_PROFILE
+  add-anytls           添加 AnyTLS；可传 ANYTLS_PORT、NEW_ANYTLS_SNI、NEW_ANYTLS_PASS
   add-tuic             暂存生成 TUIC（独立 UUID/密码/证书），可传 TUIC_PORT、NEW_TUIC_SNI
   edit-field 标签 /字段路径 [JSON值|:remove]  逐项编辑或移除字段，保存后需 apply
   disable-hopping      暂存关闭 HY2 跳跃规则，保存后需 apply
@@ -383,7 +386,7 @@ usage() {
   restore [备份路径]   校验后恢复配置、凭据、证书和跳跃设置；不替换内核
   uninstall            备份后卸载；非交互需 UNINSTALL_CONFIRM=YES
   set-sni [域名]       一次替换全部受管协议伪装站点（SNI），或用 NEW_SNI / NEW_REALITY_DOMAIN / NEW_*_SNI 指定
-  set-credentials      修改凭据；可传 NEW_UUID、NEW_HY2_PASS、NEW_HY2_OBFS_PASS、NEW_ANYTLS_PASS
+  set-credentials      修改凭据；可传 NEW_UUID、NEW_HY2_PASS、NEW_HY2_OBFS_PASS、NEW_ANYTLS_PASS、NEW_TUIC_UUID、NEW_TUIC_PASS
   migrate-identities   暂存四身份迁移，保留原 main 自动分流
   rotate-identity 身份 [协议]  暂存指定身份的新凭据，不更换共享密钥
   show-boxforge [身份] [协议]  显示结构化节点资料，all 表示全部
@@ -512,7 +515,7 @@ read_ports() {
   local -a names=("$@")
   if (( ${#names[@]} == 0 )); then names=(VLESS_PORT HY2_PORT ANYTLS_PORT TUIC_PORT); fi
   for name in "${names[@]}"; do
-    [[ ( "$name" != ANYTLS_PORT && "$name" != TUIC_PORT ) || -n "${!name}" ]] || continue
+    if [[ -z "${!name}" && ( ${STAGING:-0} == 1 || "$name" == ANYTLS_PORT || "$name" == TUIC_PORT ) ]]; then continue; fi
     value="${!name}"
     if [[ -t 0 ]]; then
       read -r -p "${name} 监听端口 [$value]：" answer
@@ -1379,8 +1382,10 @@ apply_changes() {
     [[ "$(sha256sum "$CONFIG" | cut -d ' ' -f1)" == "$(cat "$pending/base.sha256")" ]] || die '已应用配置在暂存后被其他操作修改，拒绝覆盖；请先导出并丢弃待应用修改。'
     with_staged_app "$pending" "$pending/config.json" node_config check-identities
     with_staged_app "$pending" "$pending/config.json" check_configuration
+    if [[ -f "$pending/hopping.json" ]]; then hopping_runtime validate "$pending/hopping.json" "$pending/config.json"; fi
   else
     check_configuration
+    if [[ -f "$APP/hopping.json" ]]; then hopping_runtime validate; fi
   fi
   if [[ -t 0 ]]; then
     ui title '确认即将应用的配置文件'
@@ -1525,6 +1530,20 @@ edit_inbound_field() {
 }
 
 # Complete inbound JSON editing is validated by the installed core, not a field whitelist.
+remove_protocol() {
+  local selected="$1" label answer
+  [[ ${STAGING:-0} == 1 ]] || die '只能暂存删除入站。'
+  label="$(node_config removal-label "$selected")"
+  ui warning "将删除入站 $label。应用后对应节点失效，关联的端口跳跃将关闭，需重新导出 YAML。"
+  if [[ -t 0 ]]; then
+    read -r -p '确认暂存删除？输入 YES：' answer || return 0
+    [[ "$answer" == YES ]] || return 0
+  fi
+  node_config remove-inbound "$selected"
+  check_configuration
+  export_client_files
+}
+
 edit_protocol() {
   need_root
   local selected="${1:-}" input="${2:-}" choice index result
@@ -1654,6 +1673,19 @@ restart_checked() {
   record_runtime_state
 }
 
+check_node_port() {
+  local network="$1" port="$2" flags=-ltn occupied line
+  if [[ "$network" == udp ]]; then flags=-lun; fi
+  if [[ ${STAGING:-0} == 1 ]]; then flags+=p; fi
+  occupied="$(ss -H "$flags" "( sport = :$port )")"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    # The running unit may still own a port being reassigned in pending.
+    if [[ ${STAGING:-0} == 1 && "$line" == *'"sing-box"'* ]]; then continue; fi
+    die "${network^^}/$port 已被占用。"
+  done <<< "$occupied"
+}
+
 set_node() {
   local mode="$1" answer requested_vless="${VLESS_PORT_REQUEST:-}" requested_hy2="${HY2_PORT_REQUEST:-}" requested_anytls="${ANYTLS_PORT_REQUEST:-}" requested_tuic="${TUIC_PORT_REQUEST:-}"
   need_root
@@ -1683,7 +1715,7 @@ set_node() {
       *) die '请指定协议：regenerate vless|hysteria2|anytls|tuic。' ;;
     esac
     if [[ -t 0 ]]; then
-      ui warning "将重新生成 $protocol 的连接凭据；选中 HY2/AnyTLS 时同时换新证书。该协议旧节点将失效。"
+      ui warning "将重新生成 $protocol 的连接凭据；选中 HY2/AnyTLS/TUIC 时同时换新证书。该协议旧节点将失效。"
       read -r -p '输入 YES 继续：' answer
       [[ "$answer" == YES ]] || return 0
     fi
@@ -1692,63 +1724,54 @@ set_node() {
   fi
   case "$mode" in
     regenerate-vless|regenerate-hysteria2|regenerate-anytls|regenerate-tuic) ;;
+    add-vless)
+      [[ -z "$VLESS_PORT" ]] || die 'VLESS 已存在。'
+      VLESS_PORT="${requested_vless:-$DEFAULT_VLESS_PORT}"
+      read_ports VLESS_PORT
+      check_node_port tcp "$VLESS_PORT"
+      local target="${NEW_REALITY_DOMAIN:-$REALITY_DOMAIN_REQUEST}"
+      if [[ -t 0 ]]; then
+        read -r -p "Reality 握手域名 [${target:-$DEFAULT_REALITY_DOMAIN}]：" answer
+        target="${answer:-$target}"
+      fi
+      check_reality_target "$target"
+      new_credentials vless ;;
+    add-hysteria2)
+      [[ -z "$HY2_PORT" ]] || die 'Hysteria2 已存在。'
+      HY2_PORT="${requested_hy2:-$DEFAULT_HY2_PORT}"
+      HY2_SNI="${NEW_HY2_SNI:-${REALITY_DOMAIN:-$DEFAULT_REALITY_DOMAIN}}"
+      read_ports HY2_PORT
+      check_node_port udp "$HY2_PORT"
+      if [[ -t 0 ]]; then read -r -p "Hysteria2 SNI [$HY2_SNI]：" answer; HY2_SNI="${answer:-$HY2_SNI}"; fi
+      new_credentials hysteria2 ;;
     add-tuic)
       [[ -z "$TUIC_PORT" ]] || die 'TUIC 已存在，请修改现有协议。'
       TUIC_PORT="${requested_tuic:-$DEFAULT_TUIC_PORT}"
-      TUIC_SNI="${NEW_TUIC_SNI:-$REALITY_DOMAIN}"
+      TUIC_SNI="${NEW_TUIC_SNI:-${REALITY_DOMAIN:-$DEFAULT_REALITY_DOMAIN}}"
       new_credentials tuic
       read_ports TUIC_PORT
+      check_node_port udp "$TUIC_PORT"
       if [[ -t 0 ]]; then read -r -p "TUIC SNI [$TUIC_SNI]：" answer; TUIC_SNI="${answer:-$TUIC_SNI}"; fi ;;
     add-anytls)
       [[ -z "$ANYTLS_PORT" ]] || die 'AnyTLS 已存在，请使用修改端口、SNI 或凭据功能。'
       ANYTLS_PORT="${requested_anytls:-$DEFAULT_ANYTLS_PORT}"
-      ANYTLS_SNI="${NEW_ANYTLS_SNI:-$REALITY_DOMAIN}"
+      ANYTLS_SNI="${NEW_ANYTLS_SNI:-${REALITY_DOMAIN:-$DEFAULT_REALITY_DOMAIN}}"
       ANYTLS_PASS="${NEW_ANYTLS_PASS-$(openssl rand -base64 32)}"
       read_ports ANYTLS_PORT
       if [[ -t 0 ]]; then
         read -r -p "AnyTLS SNI [$ANYTLS_SNI]：" answer; ANYTLS_SNI="${answer:-$ANYTLS_SNI}"
       fi
-      local occupied
-      if [[ ${STAGING:-0} == 1 ]]; then
-        occupied="$(ss -H -ltnp "( sport = :$ANYTLS_PORT )")"
-        [[ -z "$occupied" || "$occupied" == *'"sing-box"'* ]] || die "TCP/$ANYTLS_PORT 已被占用。"
-      else
-        occupied="$(ss -H -ltn "( sport = :$ANYTLS_PORT )")"
-        [[ -z "$occupied" ]] || die "TCP/$ANYTLS_PORT 已被占用。"
-      fi ;;
+      check_node_port tcp "$ANYTLS_PORT" ;;
     ports)
-      VLESS_PORT="${requested_vless:-$VLESS_PORT}"; HY2_PORT="${requested_hy2:-$HY2_PORT}"
+      if [[ -n "$VLESS_PORT" ]]; then VLESS_PORT="${requested_vless:-$VLESS_PORT}"; fi
+      if [[ -n "$HY2_PORT" ]]; then HY2_PORT="${requested_hy2:-$HY2_PORT}"; fi
       if [[ -n "$ANYTLS_PORT" ]]; then ANYTLS_PORT="${requested_anytls:-$ANYTLS_PORT}"; fi
       if [[ -n "$TUIC_PORT" ]]; then TUIC_PORT="${requested_tuic:-$TUIC_PORT}"; fi
       read_ports
-      local occupied
-      if [[ "$VLESS_PORT" != "$old_vless" ]]; then
-        if [[ ${STAGING:-0} == 1 ]]; then
-          occupied="$(ss -H -ltnp "( sport = :$VLESS_PORT )")"
-          [[ -z "$occupied" || "$occupied" == *'"sing-box"'* ]] || die "TCP/$VLESS_PORT 已被占用。"
-        else
-          occupied="$(ss -H -ltn "( sport = :$VLESS_PORT )")"
-          [[ -z "$occupied" ]] || die "TCP/$VLESS_PORT 已被占用。"
-        fi
-      fi
-      if [[ "$HY2_PORT" != "$old_hy2" ]]; then
-        if [[ ${STAGING:-0} == 1 ]]; then
-          occupied="$(ss -H -lunp "( sport = :$HY2_PORT )")"
-          [[ -z "$occupied" || "$occupied" == *'"sing-box"'* ]] || die "UDP/$HY2_PORT 已被占用。"
-        else
-          occupied="$(ss -H -lun "( sport = :$HY2_PORT )")"
-          [[ -z "$occupied" ]] || die "UDP/$HY2_PORT 已被占用。"
-        fi
-      fi
-      if [[ -n "$ANYTLS_PORT" && "$ANYTLS_PORT" != "$old_anytls" ]]; then
-        if [[ ${STAGING:-0} == 1 ]]; then
-          occupied="$(ss -H -ltnp "( sport = :$ANYTLS_PORT )")"
-          [[ -z "$occupied" || "$occupied" == *'"sing-box"'* ]] || die "TCP/$ANYTLS_PORT 已被占用。"
-        else
-          occupied="$(ss -H -ltn "( sport = :$ANYTLS_PORT )")"
-          [[ -z "$occupied" ]] || die "TCP/$ANYTLS_PORT 已被占用。"
-        fi
-      fi ;;
+      if [[ "$VLESS_PORT" != "$old_vless" ]]; then check_node_port "$old_vnet" "$VLESS_PORT"; fi
+      if [[ "$HY2_PORT" != "$old_hy2" ]]; then check_node_port udp "$HY2_PORT"; fi
+      if [[ -n "$ANYTLS_PORT" && "$ANYTLS_PORT" != "$old_anytls" ]]; then check_node_port tcp "$ANYTLS_PORT"; fi
+      if [[ -n "$TUIC_PORT" && "$TUIC_PORT" != "$old_tuic" ]]; then check_node_port udp "$TUIC_PORT"; fi ;;
     sni)
       local unified_sni="${2:-${NEW_SNI:-}}"
       if [[ -n "$unified_sni" ]]; then
@@ -1796,23 +1819,28 @@ set_node() {
       if [[ -n "$TUIC_PORT" ]]; then TUIC_UUID="${NEW_TUIC_UUID:-$TUIC_UUID}"; TUIC_PASS="${NEW_TUIC_PASS-$TUIC_PASS}"; fi
       if [[ -n "$ANYTLS_PORT" ]]; then ANYTLS_PASS="${NEW_ANYTLS_PASS-$ANYTLS_PASS}"; fi
       if [[ -t 0 ]]; then
-        read -r -p "VLESS UUID [$UUID]：" answer; UUID="${answer:-$UUID}"
+        if [[ -n "$VLESS_PORT" ]]; then read -r -p "VLESS UUID [$UUID]：" answer; UUID="${answer:-$UUID}"; fi
         if [[ -n "$TUIC_PORT" ]]; then
           read -r -p "TUIC UUID [$TUIC_UUID]：" answer; TUIC_UUID="${answer:-$TUIC_UUID}"
           read -r -s -p 'TUIC 密码（回车保留）：' answer; printf '\n'; TUIC_PASS="${answer:-$TUIC_PASS}"
         fi
-        read -r -s -p 'HY2 认证密码（回车保留）：' answer; printf '\n'; HY2_PASS="${answer:-$HY2_PASS}"
-        read -r -s -p 'Salamander 混淆密码（回车保留）：' answer; printf '\n'; HY2_OBFS_PASS="${answer:-$HY2_OBFS_PASS}"
+        if [[ -n "$HY2_PORT" ]]; then
+          read -r -s -p 'HY2 认证密码（回车保留）：' answer; printf '\n'; HY2_PASS="${answer:-$HY2_PASS}"
+          read -r -s -p 'Salamander 混淆密码（回车保留）：' answer; printf '\n'; HY2_OBFS_PASS="${answer:-$HY2_OBFS_PASS}"
+        fi
         if [[ -n "$ANYTLS_PORT" ]]; then
           read -r -s -p 'AnyTLS 密码（回车保留）：' answer; printf '\n'; ANYTLS_PASS="${answer:-$ANYTLS_PASS}"
         fi
       fi ;;
     rotate)
       if [[ -t 0 ]]; then
-        read -r -p '将更换全部 UUID、Reality 密钥、Short ID、HY2 和 AnyTLS 密码，旧节点将失效。输入 YES 继续：' answer
+        read -r -p '将更换全部 UUID、Reality 密钥、Short ID、HY2、AnyTLS 和 TUIC 密码，旧节点将失效。输入 YES 继续：' answer
         [[ "$answer" == YES ]] || return 0
       fi
-      new_credentials ;;
+      if [[ -n "$VLESS_PORT" ]]; then new_credentials vless; fi
+      if [[ -n "$HY2_PORT" ]]; then new_credentials hysteria2; fi
+      if [[ -n "$ANYTLS_PORT" ]]; then new_credentials anytls; fi
+      if [[ -n "$TUIC_PORT" ]]; then new_credentials tuic; fi ;;
     bbr)
       HY2_BBR_PROFILE="${HY2_BBR_PROFILE_REQUEST:-${HY2_BBR_CURRENT:-$DEFAULT_HY2_BBR_PROFILE}}"
       if [[ -t 0 ]]; then
@@ -1838,22 +1866,22 @@ set_node() {
     if [[ -n "$TUIC_PORT" && "$TUIC_SNI" != "$old_tuic_sni" ]]; then make_tls_certificate tuic "$TUIC_SNI"; fi
   elif [[ "$mode" == add-tuic || "$mode" == regenerate-tuic ]]; then
     make_tls_certificate tuic "$TUIC_SNI"
-  elif [[ "$mode" == regenerate-hysteria2 ]]; then
+  elif [[ "$mode" == regenerate-hysteria2 || "$mode" == add-hysteria2 ]]; then
     make_hy2_certificate
   elif [[ "$mode" == add-anytls || "$mode" == regenerate-anytls ]]; then
     make_tls_certificate anytls "$ANYTLS_SNI"
   fi
-  if [[ "$mode" == ports && -f "$APP/hopping.json" ]]; then
+  node_config update "$mode"
+  check_configuration
+  if [[ "$mode" == ports && -n "$HY2_PORT" && -f "$APP/hopping.json" ]]; then
     snapshot_hopping
     python_module hopping set_base_port "$APP/hopping.json" "$TEMP/hopping-plan.json" "$HY2_PORT"
     apply_hopping_plan
   fi
-  node_config update "$mode"
-  check_configuration
   export_client_files "$mode"
-  if [[ "$mode" == ports || "$mode" == add-anytls || "$mode" == add-tuic ]]; then open_firewall "$old_vless" "$old_hy2" "$old_anytls" "$old_tuic" "$old_vnet"; fi
+  if [[ "$mode" == ports || "$mode" == add-* ]]; then open_firewall "$old_vless" "$old_hy2" "$old_anytls" "$old_tuic" "$old_vnet"; fi
   restart_checked
-  if [[ "$mode" == ports || "$mode" == add-anytls || "$mode" == add-tuic ]]; then
+  if [[ "$mode" == ports || "$mode" == add-* ]]; then
     update_firewall_ownership "$old_vless" "$old_hy2" "$old_anytls" "$old_tuic" "$old_vnet"
   fi
   if [[ ! -f "$APP/client/EXPORT-ERROR.txt" ]]; then show_node_details; fi
@@ -1874,6 +1902,7 @@ export_nodes() {
   [[ -f "$CONFIG" ]] || die '请先安装。'
   begin_transaction files "$APP/client"
   node_config export
+  rm -f -- "$APP/client/EXPORT-ERROR.txt"
   show_node_details
   TRANSACTION=""
   success "节点文件已导出到 $APP/client，包含 JSON、分享链接和证书；YAML 文件请使用 export-yaml 单独导出。"
@@ -2252,12 +2281,16 @@ run_menu() {
     fi
     action="${actions[10#$choice-1]}"
     case "$action" in
+      scope:*) node_identity_menu "${action#scope:}" ;;
+      identity:*) node_protocol_menu "${action#identity:}" ;;
+      protocol:*) scoped_node_action "${action#protocol:}"; return 0 ;;
       inbound:*) protocol_submenu "${action#inbound:}" ;;
       group:*) protocol_fields_menu "$ACTIVE_INBOUND" "${action#group:}" ;;
       switch:*) protocol_switch_menu "$ACTIVE_INBOUND" "${action#switch:}" ;;
       value:*) menu_action edit-field "$ACTIVE_INBOUND" "$ACTIVE_FIELD" "${action#value:}"; return 0 ;;
       field:*) menu_action edit-field "$ACTIVE_INBOUND" "${action#field:}" ;;
       remove:*) menu_action edit-field "$ACTIVE_INBOUND" "${action#remove:}" :remove; return 0 ;;
+      remove-current) menu_action remove-protocol "$ACTIVE_INBOUND"; return 0 ;;
       edit-current) menu_action edit-protocol "$ACTIVE_INBOUND" ;;
       add-field) add_inbound_field "$ACTIVE_INBOUND" ;;
       hopping) menu_action set-hopping "$ACTIVE_INBOUND" ;;
@@ -2266,6 +2299,41 @@ run_menu() {
       *) menu_action "$action" ;;
     esac
   done
+}
+
+# Viewing always uses the applied config. Rotation must include pending migrations.
+node_identity_menu() {
+  local NODE_ACTION="$1" NODE_READER=node_config title='查看已应用节点'
+  if [[ "$NODE_ACTION" == rotate-identity ]]; then
+    NODE_READER=menu_config
+    title='轮换单个身份凭据 · 保存到待应用区'
+  fi
+  run_menu "$title · 选择身份" '' @node_identity_entries
+}
+
+node_identity_entries() {
+  "$NODE_READER" menu-identities "$NODE_ACTION"
+}
+
+node_protocol_menu() {
+  local NODE_IDENTITY="$1" index
+  local -a protocols=() choices=('全部协议' protocol:all)
+  mapfile -d '' -t protocols < <("$NODE_READER" protocols)
+  if (( ${#protocols[@]} == 0 )); then ui warning '没有可选协议。'; return 0; fi
+  for ((index=0; index<${#protocols[@]}; index+=2)); do
+    choices+=("${protocols[index+1]}" "protocol:${protocols[index]}")
+  done
+  run_menu "身份 $NODE_IDENTITY · 选择协议" '' "${choices[@]}"
+}
+
+scoped_node_action() {
+  local protocol="$1" answer
+  if [[ "$NODE_ACTION" == rotate-identity ]]; then
+    ui warning "将轮换 $NODE_IDENTITY 的凭据（协议 $protocol），应用后对应旧节点失效。"
+    read -r -p '输入 YES 继续：' answer || return 0
+    [[ "$answer" == YES ]] || return 0
+  fi
+  menu_action "$NODE_ACTION" "$NODE_IDENTITY" "$protocol"
 }
 
 protocol_entries() { menu_config menu-inbounds; }
@@ -2310,7 +2378,7 @@ add_inbound_field() {
 }
 
 protocol_creation_entries() {
-  local -a supported=('anytls' 'AnyTLS' 'add-anytls' 'tuic' 'TUIC' 'add-tuic')
+  local -a supported=('vless' 'VLESS Reality' 'add-vless' 'hysteria2' 'Hysteria2' 'add-hysteria2' 'anytls' 'AnyTLS' 'add-anytls' 'tuic' 'TUIC' 'add-tuic')
   local index installed=''
   if [[ -f "$CONFIG" ]]; then installed="$(menu_config inbound-types)"; fi
   for ((index=0; index<${#supported[@]}; index+=3)); do
@@ -2356,7 +2424,13 @@ export_menu() {
     '导出已应用节点到资料目录' export \
     '查看已应用的 Clash/Mihomo proxies YAML' show-yaml \
     '可选导出已应用的 proxies.yaml 文件' export-yaml \
-    '查看 BoxForge 结构化节点资料' show-boxforge
+    '查看 BoxForge 结构化节点资料' show-boxforge \
+    '按身份和协议筛选（已应用配置）' @group \
+    '查看分享链接' scope:show-links \
+    '查看 sing-box outbound JSON' scope:show-json \
+    '查看 Clash/Mihomo YAML' scope:show-yaml \
+    '查看 BoxForge JSON' scope:show-boxforge \
+    '查看完整连接资料' scope:show
 }
 
 service_menu() {
@@ -2456,6 +2530,7 @@ set_hopping() {
     HY2_PORT="$(node_config hopping-port "$1")"
     ui info "本次端口跳跃目标：$1 · UDP/$HY2_PORT；单个跳跃服务同时管理一个 HY2 入站。"
   fi
+  [[ -n "$HY2_PORT" ]] || die '尚未安装 Hysteria2。'
   HY2_HOP_PORTS="${requested:-$HY2_HOP_PORTS}"; HY2_HOP_INTERVAL="${interval:-$HY2_HOP_INTERVAL}"
   prepare_hopping
   hopping_runtime validate "$TEMP/hopping-plan.json"
@@ -2735,7 +2810,7 @@ main_menu() {
   run_menu 'boxsteward · sing-box 管理工具' summary \
     '节点与协议' @group \
     '安装' install \
-    '修改协议配置' @protocol_menu \
+    '修改 / 删除协议入站' @protocol_menu \
     '修改代理出口（SOCKS5 / HTTPS）' @socks_menu \
     '查看 / 导出节点' @export_menu \
     '服务与监控' @group \
@@ -2759,7 +2834,12 @@ main_menu() {
     '防火墙状态 / 详情 / 开关' @firewall_menu \
     '续期托管自签证书（应用后重导客户端）' renew-certs \
     '一键替换全部节点伪装站点（SNI）' set-sni \
-    '日志级别（默认 warn，保护访问隐私）' set-log-level
+    '日志级别（默认 warn，保护访问隐私）' set-log-level \
+    '节点快捷设置（保存后需应用）' @group \
+    '按身份和协议轮换凭据' scope:rotate-identity \
+    '手动修改凭据（固定身份为 other，HY2 混淆密码共享）' set-credentials \
+    '批量修改监听端口' set-ports \
+    '设置 Hysteria2 BBR 档位' set-hy2-bbr
 }
 
 case "${1:-menu}" in
@@ -2795,8 +2875,10 @@ case "${1:-menu}" in
   show-json) need_root; node_config json "${@:2}" ;;
   show-yaml) need_root; node_config yaml "${@:2}" ;;
   export-yaml) need_root; node_config export-yaml "${@:2}"; success "已导出 $APP/client/proxies.yaml" ;;
-  add-anytls) stage_changes set_node add-anytls ;;
-  add-tuic) stage_changes set_node add-tuic ;;
+  add-vless|add-hysteria2|add-anytls|add-tuic) stage_changes set_node "$1" ;;
+  remove-protocol)
+    [[ $# == 2 && -n "$2" ]] || die '用法：remove-protocol 标签或协议'
+    stage_changes remove_protocol "$2" ;;
   edit-protocol) stage_changes edit_protocol "${2:-}" "${3:-}" ;;
   edit-field) if (( $# >= 4 )); then stage_changes edit_inbound_field "$2" "$3" "$4"; else stage_changes edit_inbound_field "${2:-}" "${3:-}"; fi ;;
   disable-hopping) HY2_HOP_PORTS_REQUEST=0; stage_changes set_hopping "${2:-}" ;;

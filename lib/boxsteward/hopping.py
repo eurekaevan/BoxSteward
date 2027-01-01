@@ -152,6 +152,12 @@ def runtime():
         sys.exit("跳跃间隔至少 5 秒。")
     if c["enabled"] and action in ("start", "validate") and pathlib.Path(sys.argv[3]).exists():
         config = json.loads(pathlib.Path(sys.argv[3]).read_text())
+        if not any(
+            (item.get("type") or item.get("tag")) == "hysteria2"
+            and item.get("listen_port") == c["base_port"]
+            for item in config.get("inbounds", [])
+        ):
+            sys.exit("跳跃目标端口没有对应的 Hysteria2 入站。")
         for item in config.get("inbounds", []):
             kind = item.get("type") or item.get("tag")
             if kind == "hysteria2" and item.get("listen_port") == c["base_port"]:

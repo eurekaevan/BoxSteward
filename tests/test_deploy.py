@@ -2059,6 +2059,10 @@ esac
         self.assertEqual(pending['inbounds'][0]['tag'],'anytls')
         self.assertEqual(pending['inbounds'][2]['type'],'anytls')
         self.assertNotEqual(pending['inbounds'][2]['tag'],'anytls')
+        result=self.run_bash('stage_changes remove_protocol anytls')
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn('歧义',result.stderr)
+        self.assertEqual(json.loads((self.app/'pending/config.json').read_text()),pending)
 
     def test_full_editor_allows_plain_vless_with_null_optional_tls(self):
         config=self.managed_node()
@@ -2363,8 +2367,11 @@ if [[ $1 == generate ]]; then printf 'PrivateKey: XasIfmJKikt54X-Lg4AO5m87sSkmGL
     def test_export_does_not_restart_or_change_server(self):
         self.managed_node()
         before=self.config.read_bytes()
+        marker=self.app/'client/EXPORT-ERROR.txt'
+        marker.write_text('previous failure')
         result=self.run_bash('export_nodes')
         self.assertEqual(result.returncode,0,result.stderr)
+        self.assertFalse(marker.exists())
         self.assertEqual(self.config.read_bytes(),before)
         service_log=(self.root/'service.log').read_text() if (self.root/'service.log').exists() else ''
         self.assertNotIn('restart',service_log)
@@ -2513,6 +2520,152 @@ install_sing_box_official() { mkdir -p "$(dirname "$CONFIG")"; }
     def install_environment(self):
         return {f'{profile}_SOCKS_{key}': value for profile in ('AI','GOOGLE','OTHER')
                 for key,value in [('HOST','proxy.example'),('PORT','1080'),('USER','user'),('PASS','secret')]}
+
+    def test_remove_protocol_rollback_apply_and_readd_fixed(self):
+        self.setup_firewall('ufw',ufw=['ALLOW 22/tcp'])
+        r=self.run_bash(self.isolated_install_body()+'fresh_install',**self.install_environment())
+        self.assertEqual(r.returncode,0,r.stderr)
+        original=json.loads(self.config.read_text())
+        self.assertEqual(self.run_bash('node_config export-yaml').returncode,0)
+        client=self.app/'client'
+        (client/'custom.txt').write_text('keep')
+        r=self.run_bash('stage_changes remove_protocol tuic')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertTrue((client/'tuic-native.outbound.json').exists())
+        self.assertEqual(json.loads(self.config.read_text()),original)
+        before=self.file_snapshot()
+        (self.root/'fail-restart').touch()
+        self.assertNotEqual(self.run_bash('apply_changes').returncode,0)
+        self.assertEqual(self.file_snapshot(),before)
+        r=self.run_bash('apply_changes')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(json.loads(self.config.read_text())['inbounds'],original['inbounds'][:3])
+        self.assertEqual(len(json.loads((client/'boxforge.json').read_text())['nodes']),12)
+        self.assertEqual((client/'custom.txt').read_text(),'keep')
+        self.assertFalse(list(client.glob('tuic*')))
+        self.assertFalse((client/'proxies.yaml').exists())
+        self.assertFalse((self.app/'tls/tuic.key').exists())
+        rules=json.loads(self.firewall_state.read_text())['ufw']
+        self.assertIn('ALLOW 22/tcp',rules)
+        self.assertNotIn(f"ALLOW {original['inbounds'][3]['listen_port']}/udp",rules)
+        r=self.run_bash('stage_changes set_node add-tuic')
+        self.assertEqual(r.returncode,0,r.stderr)
+        pending=json.loads((self.app/'pending/config.json').read_text())
+        self.assertEqual(len(pending['inbounds'][-1]['users']),4)
+        self.assertNotEqual(pending['inbounds'][-1]['users'],original['inbounds'][-1]['users'])
+
+    def test_orphan_hopping_plan_rejected_before_apply(self):
+        self.managed_node()
+        self.setup_nat()
+        result=self.run_bash('stage_changes set_hopping',HY2_HOP_PORTS='20000:20005')
+        self.assertEqual(result.returncode,0,result.stderr)
+        plan=self.app/'pending/hopping.json'
+        data=json.loads(plan.read_text())
+        data['base_port']=12000
+        plan.write_text(json.dumps(data))
+        before=self.file_snapshot()
+        result=self.run_bash('apply_changes')
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn('没有对应的 Hysteria2',result.stderr)
+        self.assertEqual(self.file_snapshot(),before)
+
+    def test_remove_hopping_and_partial_protocol_operations(self):
+        self.managed_node(anytls=True)
+        self.setup_nat()
+        r=self.run_bash('set_hopping',HY2_HOP_PORTS='20000:20005')
+        self.assertEqual(r.returncode,0,r.stderr)
+        r=self.run_bash('stage_changes remove_protocol hysteria2')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertTrue(json.loads((self.app/'hopping.json').read_text())['enabled'])
+        self.assertFalse(json.loads((self.app/'pending/hopping.json').read_text())['enabled'])
+        r=self.run_bash('stage_changes remove_protocol vless\napply_changes')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(json.loads(self.nat_state.read_text())['batch'],'')
+        self.assertFalse((self.root/'units/sing-box-hopping.service').exists())
+        self.assertFalse((self.app/'client/hy2.crt').exists())
+        self.assertFalse((self.app/'tls/hy2.key').exists())
+        self.assertFalse((self.app/'client/vless-reality.outbound.json').exists())
+        r=self.run_bash('stage_changes remove_protocol anytls')
+        self.assertNotEqual(r.returncode,0)
+        self.assertIn('至少保留',r.stderr)
+        r=self.run_bash('stage_changes set_node ports\nstage_changes set_node rotate\nstage_changes set_node credentials',
+                        ANYTLS_PORT='17443',NEW_ANYTLS_PASS='changed')
+        self.assertEqual(r.returncode,0,r.stderr)
+        pending=self.app/'pending/config.json'
+        item=json.loads(pending.read_text())['inbounds'][0]
+        self.assertEqual(item['listen_port'],17443)
+        self.assertEqual(item['users'][0]['password'],'changed')
+        r=self.run_bash('reality_target_supported() { :; }\nstage_changes set_node add-hysteria2\nstage_changes set_node add-vless',
+                        NEW_HY2_SNI='hy.example.org',NEW_REALITY_DOMAIN='v.example.org')
+        self.assertEqual(r.returncode,0,r.stderr)
+        items=json.loads(pending.read_text())['inbounds']
+        self.assertEqual([i['type'] for i in items],['anytls','hysteria2','vless'])
+        self.assertEqual(items[1]['tls']['server_name'],'hy.example.org')
+        self.assertEqual(items[2]['tls']['reality']['handshake']['server'],'v.example.org')
+        self.assertEqual(len((self.app/'pending/client/nodes.txt').read_text().splitlines()),3)
+
+    def test_remove_protocol_guards_shared_tls_cancel_and_discard(self):
+        cfg=self.managed_node(anytls=True)
+        cfg['inbounds'][2]['tls']=cfg['inbounds'][1]['tls']
+        cfg['route']['rules'].append({'rules':[{'inbound':['hysteria2']}]})
+        self.config.write_text(json.dumps(cfg))
+        before=self.file_snapshot()
+        for name in ('unknown','hysteria2'):
+            self.assertNotEqual(self.run_bash('stage_changes remove_protocol '+name).returncode,0)
+            self.assertEqual(before,self.file_snapshot())
+        cfg['route']['rules'].pop()
+        self.config.write_text(json.dumps(cfg))
+        before=self.file_snapshot()
+        r=self.run_terminal('stage_changes remove_protocol @1','no\n')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(before,self.file_snapshot())
+        r=self.run_bash('stage_changes remove_protocol @1')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertTrue((self.app/'pending/tls/hy2.key').exists())
+        pending=self.file_snapshot()
+        r=self.run_bash('stage_changes set_node add-hysteria2')
+        self.assertNotEqual(r.returncode,0)
+        self.assertIn('拒绝覆盖',r.stderr)
+        self.assertEqual(self.file_snapshot(),pending)
+        r=self.run_bash('discard_pending',DISCARD_CONFIRM='YES')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(before,self.file_snapshot())
+
+    def test_node_menu_applied_filters_pending_rotation_and_deletion(self):
+        self.managed_node()
+        r=self.run_bash('stage_changes change_identity migrate')
+        self.assertEqual(r.returncode,0,r.stderr)
+        body='menu_action() { echo "ACTION:$*"; }\n'
+        r=self.run_terminal(body+'export_menu','7\n1\n2\n0\n0\n')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertIn('ACTION:show-json all vless',r.stdout)
+        self.assertNotIn('identity:native',r.stdout)
+        r=self.run_terminal(body+'node_identity_menu rotate-identity','4\n3\nYES\n0\n')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertIn('ACTION:rotate-identity native hysteria2',r.stdout)
+        self.assertIn('main（兼容）',r.stdout)
+        r=self.run_terminal(body+'protocol_submenu @0','5\n')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertIn('ACTION:remove-protocol @0',r.stdout)
+
+    def test_tuic_port_busy_rejected_on_add_and_change(self):
+        self.managed_node()
+        busy="""ss() {
+  if [[ "$*" == *-lunp* && "$*" == *:15443* ]]; then
+    echo 'users:(("sing-box",pid=1))'
+    echo 'users:(("other",pid=2))'
+  fi
+}
+"""
+        for action in ('add-tuic','ports'):
+            before=self.file_snapshot()
+            r=self.run_bash(busy+'stage_changes set_node '+action,TUIC_PORT='15443')
+            self.assertNotEqual(r.returncode,0)
+            self.assertIn('UDP/15443 已被占用',r.stderr)
+            self.assertEqual(before,self.file_snapshot())
+            if action=='add-tuic':
+                r=self.run_bash('stage_changes set_node add-tuic',TUIC_PORT='14443')
+                self.assertEqual(r.returncode,0,r.stderr)
 
     def test_fixed_identity_matrix_and_filtered_exports(self):
         self.setup_firewall('none')

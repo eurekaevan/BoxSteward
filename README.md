@@ -21,6 +21,7 @@
   - `google`、`ai`、`other` 分别使用三组独立上游，每组可选 SOCKS5 或 HTTPS。
   - `native` 使用 VPS 原生出口。获发该身份的客户端能使用服务器公网 IP，请单独管理凭据。
   - 支持保留旧 `main` 用户和现有自动分流的兼容迁移。
+- **协议管理**：支持删除单个入站、重新添加四种受管协议，以及只保留部分协议运行。
 - **配置编辑**：支持逐字段编辑、完整 JSON 编辑、逐项开关和字段移除。
 - **待应用配置**：修改先进入 `deployment/pending`，确认后执行 `apply` 才生效。
 - **事务与回滚**：失败时恢复配置、证书、客户端资料和原服务状态。
@@ -250,6 +251,8 @@ sudo bash boxsteward.sh apply
 
 ### 节点资料
 
+「查看 / 导出节点」可以按身份和协议筛选已应用节点的分享链接、JSON、YAML 或完整资料。「按身份和协议轮换凭据」读取待应用配置，支持先迁移再轮换，应用前不会改变正在使用的凭据。
+
 ```bash
 # 查看节点参数、分享链接、JSON 和 Clash/Mihomo YAML
 sudo bash boxsteward.sh show
@@ -373,11 +376,31 @@ HTTPS 使用 sing-box 的 [`http` 出站与 TLS](https://sing-box.sagernet.org/c
 
 修改代理协议或地址不改变节点身份。出口修改需要 `apply` 才生效，失败按原事务机制回滚。
 
-### 添加可选协议
+### 删除和重新添加入站
 
-升级旧部署或后补协议：
+从「修改 / 删除协议入站」选择具体入站，再选「删除此入站」。交互模式会显示协议、标签和端口，输入 `YES` 后才暂存。命令行可指定唯一标签或唯一协议类型。多个同类入站或名称冲突时，优先使用菜单，也可用从零开始的 `@序号`。每次删除后序号可能变化。
+
+**删除会使该入站的所有身份节点在应用后失效。** 建议先备份。以下示例适用于 Ubuntu 26.04 等使用 systemd 的受支持 Linux 服务器。
 
 ```bash
+sudo bash boxsteward.sh backup
+sudo bash boxsteward.sh remove-protocol tuic
+sudo bash boxsteward.sh summary
+# 确认后应用全部待应用修改并重启
+sudo bash boxsteward.sh apply
+```
+
+- 至少保留一个入站。脚本会拒绝删除仍被路由、DNS 或其他入站引用的目标。应用前可用 `discard-pending` 撤销全部暂存修改。
+- 删除跳跃目标 HY2 时同时暂存关闭跳跃。应用时按防火墙自动管理设置回收不再使用的脚本自有规则，保留管理员规则和其他入站仍使用的端口。
+- 删除时清理对应的自动导出文件和未共享的标准托管证书、私钥。外部证书保留。原 `proxies.yaml` 失效并移除，需要时重新执行 `export-yaml`。
+- 四种协议都可从「生成 / 重新生成协议」补回。重新添加会生成新凭据，需恢复原凭据时请恢复备份。端口和凭据的批量修改只处理现有受管协议。
+
+按需选择以下命令补回缺失的协议。
+
+```bash
+sudo VLESS_PORT=443 bash boxsteward.sh add-vless
+sudo HY2_PORT=443 NEW_HY2_SNI=www.example.com bash boxsteward.sh add-hysteria2
+
 sudo ANYTLS_PORT=10443 NEW_ANYTLS_SNI=www.example.com \
   bash boxsteward.sh add-anytls
 
@@ -607,7 +630,7 @@ sudo boxsteward show-yaml    # 获取更新后的客户端资料
 
 续期会改变证书 SHA-256 指纹，继续使用原有证书校验策略；**应用后必须重新导出并导入客户端节点**。多协议共用一张证书时仅续期一次；续期失败会恢复之前的待应用内容。
 
-自有证书可通过“修改协议配置”设置 `tls.certificate_path` / `tls.key_path`，也支持内嵌 PEM。外部、内嵌、备份导入的外部证书及 CA 签发证书不会被 `renew-certs` 覆盖。ACME 证书应由原工具续期，本脚本未新增 ACME 自动签发；使用动态证书配置时会提示无法离线确认到期时间。
+自有证书可通过“修改 / 删除协议入站”设置 `tls.certificate_path` / `tls.key_path`，也支持内嵌 PEM。外部、内嵌、备份导入的外部证书及 CA 签发证书不会被 `renew-certs` 覆盖。ACME 证书应由原工具续期，本脚本未新增 ACME 自动签发；使用动态证书配置时会提示无法离线确认到期时间。
 
 ---
 
