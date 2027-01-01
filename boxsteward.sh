@@ -362,6 +362,9 @@ usage() {
   discard-pending      丢弃待应用修改；非交互需 DISCARD_CONFIRM=YES
   summary              显示真实服务/版本、已确认运行配置及待应用配置
   firewall-status / firewall-details  查看防火墙状态及规则详情
+  firewall-add 端口/协议     手动放行，例如 8443/tcp，自动回收时保留
+  firewall-remove 端口/协议  撤销脚本规则；添加和撤销均需 YES，非交互需 FIREWALL_CONFIRM=YES
+  firewall-audit          检查可能闲置的脚本放行规则，交互模式可选中并确认撤销
   firewall-auto true|false  开关端口自动放行和回收（保留现有规则，下次 apply 生效）
   firewall-enable / firewall-disable [ufw|firewalld]  系统开关，需明确 YES 确认
     启用前检测并预先放行实际 SSH 端口；无法确认或核实放行规则时拒绝启用。
@@ -823,7 +826,7 @@ open_firewall() {
     warn '自动放行端口已关闭；现有规则保持不变，请自行确认端口可达。'
     return 0
   fi
-  local ufw_active=0 firewalld_active=0 output rc entry zone zones mode port proto rules chains family table chain
+  local entry port
   local -a endpoints=() desired=("${VLESS_NETWORK:-tcp}/$VLESS_PORT" "udp/$HY2_PORT") previous=()
   [[ -z "$ANYTLS_PORT" ]] || desired+=("tcp/$ANYTLS_PORT")
   [[ -z "$TUIC_PORT" ]] || desired+=("udp/$TUIC_PORT")
@@ -851,6 +854,12 @@ open_firewall() {
     (( known )) || endpoints+=("${candidate#*/}/${candidate%/*}")
   done
   (( ${#endpoints[@]} )) || return 0
+  allow_firewall_entries "${endpoints[@]}"
+}
+
+allow_firewall_entries() {
+  local -a endpoints=("$@")
+  local ufw_active=0 firewalld_active=0 output rc entry zone zones mode port proto rules chains family table chain
   if command -v ufw >/dev/null; then
     output="$(LC_ALL=C ufw status)"
     case "$output" in
@@ -1014,6 +1023,73 @@ set_firewall_auto() {
   [[ "$value" == true || "$value" == false ]] || die '用法：firewall-auto true|false。'
   firewall_auto "$value" >/dev/null
   success "自动放行与回收端口：$value。设置立即保存，现有规则不变；下次应用配置时生效。"
+}
+
+# Manual permits share the backend/rollback machinery, independent of automatic policy.
+firewall_port_query() {
+  local FW_CONFIG_ENDPOINTS SSH_LISTENERS pending
+  FW_CONFIG_ENDPOINTS="$(configuration_listeners)" || return 1
+  if [[ -f "$APP/pending/config.json" ]]; then
+    pending="$(configuration_listeners "$APP/pending/config.json")" || return 1
+    FW_CONFIG_ENDPOINTS+=$'\n'"$pending"
+  fi
+  # shellcheck disable=SC2034 # Read by the Python context stream.
+  SSH_LISTENERS="$(ss -H -lntup)" || die '无法读取监听端口，已停止检查。'
+  python_module firewall ownership "$@"
+}
+
+firewall_port() {
+  need_root
+  local action="$1" entry="${2:-}" answer="${FIREWALL_CONFIRM:-}" preview
+  [[ -f "$CONFIG" && -d "$APP" ]] || die '请先安装节点。'
+  [[ ! -L "$APP/firewall-owned.json" ]] || die '防火墙归属记录不能是符号链接。'
+  if [[ -z "$entry" && -t 0 ]]; then
+    read -r -p '端口/协议（例如 8443/tcp 或 443/udp，0 返回）：' entry || return 0
+    [[ "$entry" != 0 ]] || return 0
+  fi
+  entry="${entry,,}"
+  [[ "$entry" =~ ^[1-9][0-9]{0,4}/(tcp|udp)$ ]] || die '请输入 1–65535 范围内的端口及协议，例如 8443/tcp。'
+  (( ${entry%/*} <= 65535 )) || die '端口不能超过 65535。'
+  if [[ "$action" == add ]]; then
+    ui warning "立即向外部放行 $entry，后续自动回收会保留此端口。"
+  else
+    preview="$(firewall_port_query "preview-$action" "$entry")"
+    ui warning "立即撤销 $preview"
+  fi
+  if [[ -t 0 ]]; then
+    read -r -p '输入 YES 确认，其他输入取消：' answer || return 0
+    [[ "$answer" == YES ]] || { ui info '已取消，未修改规则。'; return 0; }
+  else
+    [[ "$answer" == YES ]] || die '未确认，未修改规则。非交互操作需 FIREWALL_CONFIRM=YES。'
+  fi
+  begin_transaction files "$APP/firewall-owned.json"
+  FW_RESTORE="$TEMP/firewall-restore.json"
+  if [[ "$action" == add ]]; then
+    allow_firewall_entries "$entry"
+    python_module firewall ownership manual-add "$entry"
+  else
+    firewall_port_query "manual-$action" "$entry" "$preview"
+  fi
+  TRANSACTION=''
+}
+
+firewall_audit() {
+  need_root
+  local result choice index
+  local -a entries=()
+  ui title '检查脚本放行规则 · 排除当前及待应用入站、跳跃端口、SSH 和监听端口'
+  [[ ! -L "$APP/firewall-owned.json" ]] || die '防火墙归属记录不能是符号链接。'
+  result="$(firewall_port_query audit)"
+  if [[ -z "$result" ]]; then ui info '未发现可清理的脚本放行规则。'; return 0; fi
+  ui warning '以下端口暂未检测到使用。服务可能只是暂时停止，请核实后再撤销。'
+  mapfile -t entries <<< "$result"
+  for index in "${!entries[@]}"; do ui item " $((index+1)). ${entries[index]}"; done
+  [[ -t 0 ]] || return 0
+  read -r -p '选择要撤销的编号（回车或 0 返回）：' choice || return 0
+  [[ -n "$choice" && "$choice" != 0 ]] || return 0
+  [[ "$choice" =~ ^[1-9][0-9]{0,5}$ ]] || die '无效编号。'
+  (( choice <= ${#entries[@]} )) || die '无效编号。'
+  firewall_port clean "${entries[choice-1]%% *}"
 }
 
 firewall_status() {
@@ -2411,6 +2487,10 @@ firewall_menu() {
     '查看状态和完整规则详情' firewall-details \
     '开启自动放行与回收（下次应用时执行）' firewall-auto-on \
     '关闭自动放行与回收（保留现有规则）' firewall-auto-off \
+    '手动管理（立即生效）' @group \
+    '手动放行端口' firewall-add \
+    '撤销脚本放行规则' firewall-remove \
+    '检查可能闲置的端口并选择清理' firewall-audit \
     '系统防火墙（需确认）' @group \
     '开启系统防火墙（需确认）' firewall-enable \
     '关闭系统防火墙（需确认）' firewall-disable
@@ -2854,6 +2934,10 @@ case "${1:-menu}" in
   menu) main_menu ;;
   firewall-status) firewall_status ;;
   firewall-details) firewall_status details ;;
+  firewall-add|firewall-remove)
+    (( $# <= 2 )) || die '每次只能指定一个端口/协议。'
+    firewall_port "${1#firewall-}" "${2:-}" ;;
+  firewall-audit) (( $# == 1 )) || die '用法：firewall-audit'; firewall_audit ;;
   firewall-auto) set_firewall_auto "${2:-}" ;;
   firewall-auto-on) set_firewall_auto true ;;
   firewall-auto-off) set_firewall_auto false ;;

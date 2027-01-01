@@ -114,6 +114,8 @@ def status():
     p = pathlib.Path(sys.argv[2])
     rules = json.loads(p.read_text()) if p.exists() else []
     print(f"本脚本记录的放行规则：{len(rules)} 条")
+    for entry in sorted({f"{r['port']}/{r['proto']}" for r in rules if r.get("manual")}):
+        print(f"手动保留：{entry}")
     if verbose:
         print(json.dumps(rules, indent=2, ensure_ascii=False))
         print("云安全组不在本机防火墙状态内，请在云平台查看。")
@@ -276,6 +278,60 @@ def release_ssh_ownership():
                 temporary.unlink(missing_ok=True)
 
 
+def _port_usage(app, context):
+    """Return configuration, redirect and socket usage separately for review."""
+    import json
+    import re
+    import sys
+
+    configured = set()
+    for line in context.require("FW_CONFIG_ENDPOINTS").splitlines():
+        if line:
+            proto, port, *_ = line.split()
+            configured.add((proto, int(port)))
+    ranges = []
+    for directory in (app, app / "pending"):
+        path = directory / "hopping.json"
+        if not path.exists():
+            continue
+        plan = json.loads(path.read_text())
+        if plan["enabled"]:
+            for spec in plan["ports"]:
+                bounds = spec.split(":")
+                ranges.append((int(bounds[0]), int(bounds[-1])))
+            configured.add(("udp", int(plan["base_port"])))
+    sockets = set()
+    ssh = set()
+    for key in ("SSH_CONNECTION", "SSH_CLIENT"):
+        fields = context.get(key, "").split()
+        if fields and fields[-1].isdigit():
+            ssh.add(int(fields[-1]))
+    for line in context.require("SSH_LISTENERS").splitlines():
+        fields = line.split()
+        if not fields or fields[0] not in ("tcp", "tcp6", "udp", "udp6"):
+            continue
+        if len(fields) < 6 or not fields[4].split(":")[-1].isdigit():
+            sys.exit("无法识别监听信息，停止检查。")
+        proto = fields[0].removesuffix("6")
+        port = int(fields[4].split(":")[-1])
+        sockets.add((proto, port))
+        if proto == "tcp" and re.search(r'\("(?:sshd|sshd-session|dropbear|systemd)"[,)]', line):
+            ssh.add(port)
+
+    def usage(proto, port):
+        if proto == "tcp" and port in ssh:
+            return "SSH 或系统套接字"
+        if (proto, port) in configured:
+            return "当前或待应用入站"
+        if proto == "udp" and any(low <= port <= high for low, high in ranges):
+            return "HY2 跳跃端口"
+        if (proto, port) in sockets:
+            return "有进程监听"
+        return ""
+
+    return usage
+
+
 def ownership():
     import json
     import os
@@ -434,6 +490,53 @@ def ownership():
         sys.exit()
 
     old = json.loads(ledger.read_text()) if ledger.exists() else []
+    manual = mode.startswith("manual-") or mode.startswith("preview-")
+    if manual:
+        match = re.fullmatch(r"([1-9][0-9]{0,4})/(tcp|udp)", sys.argv[2])
+        if not match or int(match[1]) > 65535:
+            sys.exit("无效端口或协议。")
+        target = (match[2], int(match[1]))
+
+    def endpoint(record):
+        return record["proto"], record["port"]
+
+    if mode == "audit" or (manual and mode != "manual-add"):
+        usage = _port_usage(app, context)
+        grouped = {}
+        for record in old:
+            key = endpoint(record)
+            if mode != "audit" and key != target:
+                continue
+            if exists(record):
+                grouped.setdefault(key, []).append(record)
+        if mode != "audit" and not grouped:
+            sys.exit("没有匹配且可核实的脚本放行规则，不修改管理员规则。")
+        for (proto, port), records in sorted(grouped.items()):
+            reason = usage(proto, port)
+            entry = f"{port}/{proto}"
+            if reason:
+                if mode == "audit":
+                    print(f"保留 {entry} · {reason}", file=sys.stderr)
+                    continue
+                if reason != "有进程监听" or mode.endswith("-clean"):
+                    sys.exit(f"{entry} 仍用于{reason}，拒绝撤销。")
+            origin = "手动" if any(r.get("manual") for r in records) else "自动"
+            backends = set()
+            for record in records:
+                name = record["backend"]
+                if name == "firewalld":
+                    name += f"/{record['zone']}/{record['mode']}"
+                elif name == "nft":
+                    name += f"/{record['family']}/{record['table']}/{record['chain']}"
+                backends.add(name)
+            note = " · 仍有进程监听，撤销可能中断访问" if reason else ""
+            label = f"{entry} · {origin} · {', '.join(sorted(backends))} · {len(records)} 条规则{note}"
+            if mode == "audit" or mode.startswith("preview-"):
+                print(label)
+            elif len(sys.argv) != 4 or sys.argv[3] != label:
+                sys.exit("端口状态已改变，请重新检查。")
+        if mode == "audit" or mode.startswith("preview-"):
+            return
     if mode in ("existing-nft", "existing-iptables"):
         # The ledger survives a reboot, but native firewall rules may not.
         rules = json.load(sys.stdin)["nftables"] if mode == "existing-nft" else None
@@ -491,9 +594,24 @@ def ownership():
                     break
             else:
                 sys.exit("无法识别本次新增的 nftables 端口规则。")
+    pinned = {endpoint(record) for record in old if record.get("manual")}
+    if mode == "manual-add":
+        if not new and not any(endpoint(r) == target and exists(r) for r in old):
+            sys.exit("未新增规则。请检查是否已有管理员放行规则或没有启用受支持的防火墙。")
+        pinned.add(target)
+        for record in old:
+            if endpoint(record) == target:
+                record["manual"] = True
+    for record in new:
+        if endpoint(record) in pinned:
+            record["manual"] = True
+
     retired = set()
-    legacy = len(sys.argv) in (3, 4, 5, 6)
-    if mode == "reconcile" or legacy or context.get("FW_PREVIOUS_ENDPOINTS"):
+    legacy = not manual and len(sys.argv) in (3, 4, 5, 6)
+    if manual:
+        if mode != "manual-add":
+            retired.add(target)
+    elif mode == "reconcile" or legacy or context.get("FW_PREVIOUS_ENDPOINTS"):
         current = set()
         previous = set()
         if mode == "reconcile" or context.get("FW_CONFIG_ENDPOINTS"):
@@ -528,7 +646,7 @@ def ownership():
         if mode == "reconcile":
             # Changes made while automation was off are absent from the last config.
             previous.update((record["proto"], record["port"]) for record in old)
-        retired = previous - current
+        retired = previous - current - pinned
         if not ledger.exists() and retired:
             print(
                 "提示：旧部署没有防火墙归属记录，已有旧端口规则将保留，请自行确认。",
@@ -632,8 +750,12 @@ def ownership():
                 )
         else:
             run(command(record, False))
+    if manual and mode != "manual-add" and not removed:
+        sys.exit("规则状态已变化，请重新检查。")
     save(ledger, remaining + new)
-    if removed and mode == "reconcile":
+    if mode == "manual-add":
+        print(f"已手动保留 {sys.argv[2]}，自动回收不会撤销此规则。")
+    if removed and (mode == "reconcile" or manual):
         closed = {f"{r['proto'].upper()}/{r['port']}" for r in removed}
         print("已撤销脚本放行规则：" + "、".join(sorted(closed)), file=sys.stderr)
 

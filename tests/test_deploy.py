@@ -3787,6 +3787,109 @@ apply_changes""",VLESS_PORT='15443',HY2_PORT='16443')
                          {15443,16443})
         self.assertNotIn('"delete"',(self.root/'firewall.log').read_text())
 
+    def check_manual_firewall(self, backend):
+        self.managed_node()
+        self.setup_firewall(backend)
+        ledger=self.app/'firewall-owned.json'
+        for command in ('set_firewall_auto false','firewall_port add 18080/tcp','firewall_port add 18080/udp'):
+            r=self.run_bash(command,FIREWALL_CONFIRM='YES')
+            self.assertEqual(r.returncode,0,r.stderr)
+        self.assertFalse((self.root/'service.log').exists())
+        rules=json.loads(ledger.read_text())
+        self.assertTrue(all(x['manual'] for x in rules))
+        self.assertEqual({x['proto'] for x in rules},{'tcp','udp'})
+        r=self.run_bash('firewall_port add 18080/tcp',FIREWALL_CONFIRM='YES')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(json.loads(ledger.read_text()),rules)
+        r=self.run_bash('set_firewall_auto true\napply_changes')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual([x for x in json.loads(ledger.read_text()) if x.get('manual')],rules)
+        r=self.run_bash('firewall_port remove 18080/tcp',FIREWALL_CONFIRM='YES')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual([x for x in json.loads(ledger.read_text()) if x.get('manual')],
+                         [x for x in rules if x['proto']=='udp'])
+        r=self.run_bash('firewall_audit')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertIn('18080/udp',r.stdout)
+        self.assertNotIn('18080/tcp',r.stdout)
+        self.assertNotIn('8443/tcp',r.stdout)
+
+    def test_manual_firewall_ufw(self): self.check_manual_firewall('ufw')
+    def test_manual_firewall_firewalld(self): self.check_manual_firewall('firewalld')
+    def test_manual_firewall_nft(self): self.check_manual_firewall('nft')
+    def test_manual_firewall_iptables(self): self.check_manual_firewall('iptables')
+
+    def test_manual_firewall_confirm_and_audit_selection(self):
+        self.managed_node()
+        state=self.setup_firewall('ufw',ufw=['ALLOW 22/tcp'])
+        dispatch=SOURCE[SOURCE.index('\ncase "${1:'):]
+        for args in ('firewall-add 3333/tcp','firewall-remove 22/tcp','firewall-add 65536/udp',
+                     'firewall-add 0001/udp','firewall-add 123/sctp','firewall-add 123/tcp 124/tcp'):
+            r=self.run_bash('set -- '+args+'\n'+dispatch,FIREWALL_CONFIRM='NO' if '3333' in args else 'YES')
+            self.assertNotEqual(r.returncode,0)
+        r=self.run_terminal('firewall_port add','3333/tcp\nno\n')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(json.loads(self.firewall_state.read_text()),state)
+        r=self.run_terminal('set -- firewall-add\n'+dispatch,'3333/tcp\nYES\n')
+        self.assertEqual(r.returncode,0,r.stderr)
+        before=self.file_snapshot()
+        rules=self.firewall_state.read_bytes()
+        for answer in ('0\n','1\nNO\n'):
+            r=self.run_terminal('set -- firewall-audit\n'+dispatch,answer)
+            self.assertEqual(r.returncode,0,r.stderr)
+            self.assertIn('1. 3333/tcp',r.stdout)
+            self.assertEqual(self.file_snapshot(),before)
+            self.assertEqual(self.firewall_state.read_bytes(),rules)
+        r=self.run_terminal('set -- firewall-audit\n'+dispatch,'1\nYES\n')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(json.loads(self.firewall_state.read_text())['ufw'],['ALLOW 22/tcp'])
+
+    def test_manual_firewall_protects_pending_ssh_hopping_and_listeners(self):
+        self.managed_node()
+        self.setup_firewall('ufw')
+        for entry in ('2222/tcp','20004/udp','9555/udp','4000/tcp','8443/tcp','20004/tcp'):
+            r=self.run_bash('firewall_port add '+entry,FIREWALL_CONFIRM='YES')
+            self.assertEqual(r.returncode,0,r.stderr)
+        r=self.run_bash('stage_changes set_node ports',HY2_PORT='9555')
+        self.assertEqual(r.returncode,0,r.stderr)
+        (self.app/'pending/hopping.json').write_text(json.dumps({
+            'enabled':True,'ports':['20000:20005'],'base_port':9555}))
+        sockets="""ss() {
+  echo 'tcp LISTEN 0 128 *:2222 *:* users:(("sshd",pid=5))'
+  echo 'tcp LISTEN 0 128 *:4000 *:* users:(("app",pid=7))'
+}
+"""
+        before=self.file_snapshot()
+        r=self.run_bash(sockets+'firewall_audit',FIREWALL_CONFIRM='YES')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertIn('20004/tcp',r.stdout)
+        for entry in ('2222/tcp','20004/udp','9555/udp','4000/tcp','8443/tcp'):
+            self.assertNotIn(entry,r.stdout)
+            r=self.run_bash(sockets+'firewall_port clean '+entry,FIREWALL_CONFIRM='YES')
+            self.assertNotEqual(r.returncode,0)
+        r=self.run_bash("ss() { return 1; }; firewall_port remove 20004/tcp",FIREWALL_CONFIRM='YES')
+        self.assertNotEqual(r.returncode,0)
+        self.assertEqual(before,self.file_snapshot())
+
+    def test_manual_firewall_rollback_and_external_rules(self):
+        self.managed_node()
+        self.setup_firewall('firewalld',firewalld=['runtime:public:8888/tcp'])
+        r=self.run_bash('firewall_port add 8888/tcp',FIREWALL_CONFIRM='YES')
+        self.assertEqual(r.returncode,0,r.stderr)
+        before=self.file_snapshot()
+        state=json.loads(self.firewall_state.read_text())
+        state['fail_remove']='runtime:work:8888/tcp'
+        self.firewall_state.write_text(json.dumps(state))
+        r=self.run_bash('firewall_port remove 8888/tcp',FIREWALL_CONFIRM='YES')
+        self.assertNotEqual(r.returncode,0)
+        self.assertEqual(self.file_snapshot(),before)
+        self.assertEqual(sorted(json.loads(self.firewall_state.read_text())['firewalld']),sorted(state['firewalld']))
+        del state['fail_remove']
+        self.firewall_state.write_text(json.dumps(state))
+        r=self.run_bash('firewall_port remove 8888/tcp',FIREWALL_CONFIRM='YES')
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(json.loads(self.firewall_state.read_text())['firewalld'],['runtime:public:8888/tcp'])
+
     def test_firewall_malformed_automation_setting_fails_before_rule_mutation(self):
         self.managed_node();initial=self.setup_firewall('ufw')
         (self.app/'firewall-settings.json').write_text('{"automatic_ports":"false"}')

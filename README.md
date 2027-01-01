@@ -446,6 +446,23 @@ sudo FIREWALL_CONFIRM=YES bash boxsteward.sh firewall-disable ufw
 - 裸 nftables / iptables 规则仅在当前运行时生效。
 - 云防火墙 / 安全组需要单独配置。
 
+#### 手动管理和闲置端口检查
+
+在「防火墙」菜单的「手动管理」分组中，可以放行端口、撤销脚本规则或检查可能闲置的端口。以下命令适用于已安装 BoxSteward 的 Ubuntu 26.04 等受支持 Linux 系统。
+
+```bash
+sudo boxsteward firewall-audit
+sudo boxsteward firewall-add 18080/tcp
+sudo boxsteward firewall-remove 18080/tcp
+```
+
+**手动操作立即修改本机防火墙，不重启 sing-box。** 每次只处理一个 `端口/协议`，TCP 和 UDP 分开确认。交互操作须输入 `YES`，其他输入取消。非交互添加或撤销须显式设置 `FIREWALL_CONFIRM=YES`。
+
+- **放行**会向外部开放指定端口。自动管理关闭时仍可手动操作。脚本会标记手动保留的规则，后续 `apply` 不会自动回收它们。可用 `firewall-status` 查看。已有的管理员规则不会转为脚本所有。
+- **撤销**仅处理可核实的脚本规则。当前和待应用入站、HY2 跳跃端口、已识别的 SSH 和系统套接字受保护。若其他进程仍在监听，直接撤销会先提示可能中断访问。同一端口和协议对应的多条脚本规则会一起处理。
+- **检查**对照脚本记录、实际防火墙规则和本机监听状态，排除受保护和有进程监听的端口。暂时停机的服务也可能入选。交互时选择编号并确认后才撤销，回车或 `0` 退出。非交互检查只列出结果，即使设置了 `FIREWALL_CONFIRM=YES` 也不会清理。
+- 检查范围限于 BoxSteward 管理的放行规则。管理员规则可用 `firewall-details` 查看。裸 nftables 和 iptables 的手动放行仍仅在当前运行时生效。卸载会清理脚本拥有的规则，包括手动添加的规则。
+
 ### 备份与恢复
 
 ```bash
@@ -572,7 +589,7 @@ sudo UNINSTALL_CONFIRM=YES bash boxsteward.sh uninstall
 | `BACKUP_FILE` | `backup` / `restore` 的默认文件路径 |
 | `DISCARD_CONFIRM=YES` | 非交互丢弃待应用修改 |
 | `UNINSTALL_CONFIRM=YES` | 非交互卸载 |
-| `FIREWALL_CONFIRM=YES` | 非交互系统防火墙开关 |
+| `FIREWALL_CONFIRM=YES` | 非交互系统防火墙开关、手动放行和撤销单个端口 |
 | `VISUAL` / `EDITOR` | 完整编辑使用的编辑器，默认 `nano` |
 
 > 建议在 root shell 中使用权限为 `0600` 的环境文件加载凭据，避免密码进入 shell 历史或进程参数。
